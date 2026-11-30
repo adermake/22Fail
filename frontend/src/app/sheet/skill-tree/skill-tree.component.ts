@@ -11,7 +11,8 @@ import { SkillBlock } from '../../model/skill-block.model';
 import { AuthService } from '../../services/auth.service';
 import {
   talentPointCostForSkill, totalTalentPointsAtLevel, canLearnFromClass, classIsHad,
-  classLockReason, ClassGateInput, spentTalentPoints,
+  classLockReason, ClassGateInput, spentTalentPoints, learnedCountForClass, learnedSkillCountForClass,
+  miscLevelsForClass, miscTalentCost,
 } from '../../utils/skill-tree-rules.util';
 
 interface ClassPosition {
@@ -532,9 +533,43 @@ export class SkillTreeComponent implements OnInit, AfterViewInit {
     return (this.sheet.learnedSkillIds || []).includes(skillId);
   }
 
+  /** Progress shown on the node: learned skills + Sonstiges levels (capped at the class size). */
   getLearnedCountForClass(className: string): number {
-    const classSkills = getSkillsForClass(className);
-    return classSkills.filter(s => this.isSkillLearned(s.id)).length;
+    return learnedCountForClass(
+      className, this.sheet.learnedSkillIds || [], getSkillsForClass, this.sheet.miscTalents,
+    );
+  }
+
+  // ── Sonstiges ───────────────────────────────────────────────────────────────
+
+  getMiscLevels(className: string): number {
+    return miscLevelsForClass(className, this.sheet.miscTalents);
+  }
+
+  getMiscCost(className: string): number {
+    return miscTalentCost(className);
+  }
+
+  /** Buy one Sonstiges level: same gate and price as a skill of this class. */
+  addMiscLevel(className: string): void {
+    const cost = miscTalentCost(className);
+    if (!this.canLearnFromClass(className) || this.getAvailableTalentPoints() < cost) return;
+    const cur = this.sheet.miscTalents?.[className] ?? { levels: 0, paid: 0 };
+    this.setMisc(className, { levels: cur.levels + 1, paid: cur.paid + cost });
+  }
+
+  /** Take one level back, refunding its share of what was paid. */
+  removeMiscLevel(className: string): void {
+    const cur = this.sheet.miscTalents?.[className];
+    if (!cur || cur.levels <= 0) return;
+    const refund = Math.round(cur.paid / cur.levels);
+    this.setMisc(className, { levels: cur.levels - 1, paid: Math.max(0, cur.paid - refund) });
+  }
+
+  private setMisc(className: string, entry: { levels: number; paid: number }): void {
+    this.sheet.miscTalents = { ...(this.sheet.miscTalents ?? {}), [className]: entry };
+    // Only this class's entry goes out — never the whole map from this copy.
+    this.patch.emit({ path: `miscTalents.${className}`, value: entry });
   }
 
   getTotalSkillsForClass(className: string): number {
@@ -553,7 +588,9 @@ export class SkillTreeComponent implements OnInit, AfterViewInit {
 
   /** Points spent, charging each skill what it actually cost when it was bought. */
   getSpentTalentPoints(): number {
-    return spentTalentPoints(this.sheet.learnedSkillIds || [], this.sheet.skillCostsPaid, getSkillById);
+    return spentTalentPoints(
+      this.sheet.learnedSkillIds || [], this.sheet.skillCostsPaid, getSkillById, this.sheet.miscTalents,
+    );
   }
 
   /** Remember the price of a freshly bought skill so a later price change can't re-charge it. */
@@ -574,10 +611,11 @@ export class SkillTreeComponent implements OnInit, AfterViewInit {
 
   // ── Class mastery ───────────────────────────────────────────────────────────
 
-  /** Every skill of the class is learned. */
+  /** Every real skill of the class is learned (Sonstiges does not count towards mastery). */
   isClassMastered(className: string): boolean {
     const total = this.getTotalSkillsForClass(className);
-    return total > 0 && this.getLearnedCountForClass(className) >= total;
+    return total > 0
+      && learnedSkillCountForClass(className, this.sheet.learnedSkillIds || [], getSkillsForClass) >= total;
   }
 
   /** The player ticked "Veredelung abgeschlossen" — the class stops glowing. */
@@ -674,12 +712,13 @@ export class SkillTreeComponent implements OnInit, AfterViewInit {
       learnedSkillIds: this.sheet.learnedSkillIds || [],
       gmUnlockedClasses: this.sheet.gmUnlockedClasses || [],
       skillsOfClass: getSkillsForClass,
+      miscTalents: this.sheet.miscTalents,
     };
   }
 
-  /** A class counts as "had" once half of its skills are learned. */
+  /** A class counts as "had" once half of its skills (incl. Sonstiges levels) are learned. */
   hasClass(className: string): boolean {
-    return classIsHad(className, this.sheet.learnedSkillIds || [], getSkillsForClass);
+    return classIsHad(className, this.sheet.learnedSkillIds || [], getSkillsForClass, this.sheet.miscTalents);
   }
 
   /** GM override: the class was force-unlocked for this character. */

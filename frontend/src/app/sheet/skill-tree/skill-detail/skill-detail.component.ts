@@ -37,6 +37,16 @@ export class SkillDetailComponent {
   @Input() isGM: boolean = false;
   @Input() gmUnlocked: boolean = false;
 
+  /** "Sonstiges": levels bought in this class and the price of one more. */
+  @Input() miscLevels = 0;
+  @Input() miscCost = 1;
+  @Output() addMisc = new EventEmitter<void>();
+  @Output() removeMisc = new EventEmitter<void>();
+
+  get canAddMisc(): boolean {
+    return this.canLearnFromClass && this.availablePoints >= this.miscCost;
+  }
+
   @Output() learnSkill = new EventEmitter<SkillDefinition>();
   @Output() unlearnSkill = new EventEmitter<SkillDefinition>();
   @Output() close = new EventEmitter<void>();

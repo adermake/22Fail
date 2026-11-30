@@ -12,7 +12,6 @@ import { AssetBrowserApiService } from '../../services/asset-browser-api.service
 import { AssetFile } from '../../model/asset-browser.model';
 import { MaterialBlock, ForgeTrait, createEmptyForgeTrait } from '../../model/forging.model';
 import { ForgeTraitEditorComponent } from '../../shared/forge-trait-editor/forge-trait-editor.component';
-import { AuthService } from '../../services/auth.service';
 import { IngredientBlock, ExtractorBlock, BREW_SLOT_LABELS } from '../../model/brewing.model';
 import { SoulBlock, effectiveSoulStats } from '../../model/soul-block.model';
 import { NPC_STAT_KEYS, NpcStatKey } from '../../model/npc-statblock.model';
@@ -167,9 +166,8 @@ export class WissenComponent implements OnInit {
   // ─── Eigene Schmiedemerkmale ─────────────────────────────────────────────────
   // Stored on the sheet (`customForgeTraits`) and offered by the Schmiede next to the library ones.
 
-  private auth = inject(AuthService);
-  /** Only the GM may give a personal Merkmal a script (real stat changes while worn). */
-  readonly canScript = this.auth.isAdmin;
+  /** Players script their own Merkmale too — the table polices itself (user's call). */
+  readonly canScript = () => true;
 
   /** The Merkmal open in the editor; `isNew` decides append vs. replace. */
   editingTrait: ForgeTrait | null = null;
@@ -194,8 +192,6 @@ export class WissenComponent implements OnInit {
 
   saveCustomTrait(trait: ForgeTrait): void {
     // A player-made Merkmal is known to its character only; keep it out of every tier logic.
-    // A script the GM added survives a player's later text edit: the editor hides the field for
-    // players but carries the value through untouched.
     const clean: ForgeTrait = { ...trait, isPublic: false, knowledgeTier: undefined };
     if (this.editingIsNew) {
       // An append: cannot overwrite a Merkmal added elsewhere at the same moment. Not added to

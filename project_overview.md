@@ -91,6 +91,7 @@ Loot-Bündel gibt es nicht mehr — vorbereitete Beute ist der GM-Schreibtisch (
   - `CLASS_DEFINITIONS`: `ClassHierarchy` (string-index) → `{ tier:1-5, angle, children[] }` — bestimmt Rang-Badge
   - **Fähigkeitenbaum** (renamed from Talentbaum): Skill-Tree für class-based Fähigkeiten
     - `CharacterSheet.talentPoints/talentPointsBonus/learnedSkillIds` — intern unverändert, UI-Labels "Fähigkeitspunkte (FP)"
+    - **Sonstiges** (unten im Klassen-Detailpanel): `miscTalents[klasse] = {levels, paid}`, beliebig oft steigerbar, kostet wie eine Fähigkeit der Klasse, zählt je Stufe als gelernte Fähigkeit zur Hälfte-Schwelle (ohne die Klasse zu vergrößern, nicht zur Meisterung). Regeln in `skill-tree-rules.util.ts`.
   - `app-skills` (`sheet/skills/`): 2-Spalten-Grid, Suchleiste + 5 Filter (Typ/Klasse/Aktion/Kosten/Rang)
   - `app-skill` (`sheet/skill/`): Kompakte Game-Karte mit Typ-Farbcodierung CSS `--tc`/`--tc-bg`
     - Typen-Farben: active=#f59e0b, passive=#a78bfa, dice_bonus=#34d399, stat_bonus=#38bdf8
@@ -462,7 +463,7 @@ Ersetzt die alte "Bibliothek" der World-View. Drei Spalten: **Porträts ⟂ Vorb
   - `MaterialStats`: haltbarkeit, haltbarkeitSkalierung, effektivitaet, effektivitaetSkalierung, weight, ruestungsmalus?, extraEffect?, reqBase?, reqScaling?
   - `ForgeTrait`: id, name, description, effect, schmiedepunktKosten, maxLevel, scalable, isPublic, libraryOrigin — **kein discount** (discount ist session-level UI)
 - **Waffengröße**: LIGHT×0.8 / MEDIUM×1.0 / HEAVY×1.2 — multipliziert finalHaltbarkeit, finalEffektivitaet, finalWeight
-- **Eigene Merkmale** (`sheet.customForgeTraits`): Spieler legen sie im Wissen-Tab → Merkmale an („+ Eigenes Merkmal“, `ForgeTraitEditorComponent` mit `personal` = ohne Wissensstufe, `allowScript` nur für den GM). Die Schmiede bietet sie neben den Bibliotheks-Merkmalen an (Chip „Eigen“); ein geschmiedeter Gegenstand bettet eine Kopie ein, Löschen ändert ihn nicht.
+- **Eigene Merkmale** (`sheet.customForgeTraits`): Spieler legen sie im Wissen-Tab → Merkmale an („+ Eigenes Merkmal“, `ForgeTraitEditorComponent` mit `personal` = ohne Wissensstufe; Skript dürfen Spieler selbst schreiben). Die Schmiede bietet sie neben den Bibliotheks-Merkmalen an (Chip „Eigen“); ein geschmiedeter Gegenstand bettet eine Kopie ein, Löschen ändert ihn nicht.
 - **Rabatt**: Session-Feld `traitDiscount` (0-100%) in forging.component.ts — nicht in ForgeTrait-Daten gespeichert. Effektivkosten = `max(1, round(baseCost * (1 - discount/100)))`
 - **Stapelbare Materialien**: `stackable: true` erlaubt dasselbe Material mehrfach in einem Slot; `stackLevels[]` enthält Beschreibung pro Stapelstufe (Index 0 = Stufe 1)
 - **Rarität-Farbcodierung**: COMMON = Standard, RARE = Blauer Glow, LEGENDARY = Goldener Glow (in wissen + forging + material-editor)

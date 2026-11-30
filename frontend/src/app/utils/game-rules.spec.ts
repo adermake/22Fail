@@ -10,7 +10,10 @@ import { SkillBlock } from '../model/skill-block.model';
 import {
   knowledgeTierOf, setKnowledgeTier, isKnowledgeVisible, isKnowledgeUsable,
 } from './knowledge-tier.util';
-import { spentTalentPoints, legacyTalentPointCostForTier } from './skill-tree-rules.util';
+import {
+  spentTalentPoints, legacyTalentPointCostForTier, classIsHad, learnedCountForClass,
+  learnedSkillCountForClass, miscLevelsForClass,
+} from './skill-tree-rules.util';
 import { FORGE_BASE_COST, nextForgeCost, totalForgeSPSpent } from '../model/forging.model';
 
 /**
@@ -253,6 +256,30 @@ describe('Fähigkeitspunkt-Buchhaltung', () => {
 
   it('counts an infinite skill once per instance', () => {
     expect(spentTalentPoints(['neu', 'neu', 'neu'], { neu: 2 }, byId)).toBe(6);
+  });
+
+  it('adds what was paid for Sonstiges', () => {
+    expect(spentTalentPoints(['neu'], { neu: 2 }, byId, { Krieger: { levels: 3, paid: 6 } })).toBe(8);
+  });
+});
+
+describe('Sonstiges im Fähigkeitenbaum', () => {
+  // A class with 4 skills: the bar ("had") is 2.
+  const skillsOfClass = (c: string) => (c === 'K' ? [{ id: 'a' }, { id: 'b' }, { id: 'c' }, { id: 'd' }] : []);
+
+  it('each level counts as one learned skill towards the bar', () => {
+    expect(classIsHad('K', ['a'], skillsOfClass)).toBe(false);
+    expect(classIsHad('K', ['a'], skillsOfClass, { K: { levels: 1, paid: 1 } })).toBe(true);
+    expect(classIsHad('K', [], skillsOfClass, { K: { levels: 2, paid: 2 } })).toBe(true);
+  });
+
+  it('does not raise the bar and never counts past the class size', () => {
+    expect(learnedCountForClass('K', ['a', 'b'], skillsOfClass, { K: { levels: 9, paid: 9 } })).toBe(4);
+    expect(learnedSkillCountForClass('K', ['a', 'b'], skillsOfClass)).toBe(2);
+  });
+
+  it('only counts for its own class', () => {
+    expect(miscLevelsForClass('X', { K: { levels: 3, paid: 3 } })).toBe(0);
   });
 });
 

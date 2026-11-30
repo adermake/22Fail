@@ -30,7 +30,9 @@ export class LevelclassComponent {
 
   /** FP spent, charging every skill what it actually cost when it was bought. */
   get spentTalentPoints(): number {
-    return spentTalentPoints(this.sheet.learnedSkillIds || [], this.sheet.skillCostsPaid, getSkillById);
+    return spentTalentPoints(
+      this.sheet.learnedSkillIds || [], this.sheet.skillCostsPaid, getSkillById, this.sheet.miscTalents,
+    );
   }
 
   get totalTalentPoints(): number {

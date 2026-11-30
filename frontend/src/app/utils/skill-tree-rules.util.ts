@@ -52,8 +52,32 @@ export function classParentMap(): Map<string, string[]> {
   return parents;
 }
 
-/** How many skills of a class the character has learned (infinite skills counted once). */
-export function learnedCountForClass(
+// ── Sonstiges ────────────────────────────────────────────────────────────────
+
+/**
+ * "Sonstiges" levels per class: a point sink for things outside the tree (a custom skill agreed
+ * with the GM). Each level costs what one skill of that class costs and counts as ONE learned skill
+ * towards the class's half-bar — without adding a skill to the class, so the bar does not move.
+ * `paid` is the total charged, kept like `skillCostsPaid` so a later price change can't re-charge it.
+ */
+export type MiscTalents = Readonly<Record<string, { levels: number; paid: number }>>;
+
+export function miscLevelsForClass(className: string, misc: MiscTalents | undefined): number {
+  return Math.max(0, misc?.[className]?.levels ?? 0);
+}
+
+/** Price of one Sonstiges level in a class — the same as one of its skills. */
+export function miscTalentCost(className: string): number {
+  return talentPointCostForTier(CLASS_DEFINITIONS[className]?.tier ?? 1);
+}
+
+/** Points spent on Sonstiges across all classes. */
+export function spentMiscTalentPoints(misc: MiscTalents | undefined): number {
+  return Object.values(misc ?? {}).reduce((sum, m) => sum + Math.max(0, m?.paid ?? 0), 0);
+}
+
+/** How many real skills of a class the character has learned (infinite skills counted once). */
+export function learnedSkillCountForClass(
   className: string,
   learnedSkillIds: readonly string[],
   skillsOfClass: (className: string) => { id: string }[],
@@ -63,23 +87,40 @@ export function learnedCountForClass(
 }
 
 /**
+ * Progress towards the class's bar: learned skills plus Sonstiges levels, capped at the class size
+ * (Sonstiges never pushes a class past "everything learned").
+ */
+export function learnedCountForClass(
+  className: string,
+  learnedSkillIds: readonly string[],
+  skillsOfClass: (className: string) => { id: string }[],
+  misc?: MiscTalents,
+): number {
+  const total = skillsOfClass(className).length;
+  const learned = learnedSkillCountForClass(className, learnedSkillIds, skillsOfClass);
+  return Math.min(total, learned + miscLevelsForClass(className, misc));
+}
+
+/**
  * A class counts as "had" once HALF of its skills are learned — the same bar the tree has always
- * used to unlock children.
+ * used to unlock children. Sonstiges levels count towards it.
  */
 export function classIsHad(
   className: string,
   learnedSkillIds: readonly string[],
   skillsOfClass: (className: string) => { id: string }[],
+  misc?: MiscTalents,
 ): boolean {
   const total = skillsOfClass(className).length;
   if (total === 0) return false;
-  return learnedCountForClass(className, learnedSkillIds, skillsOfClass) >= Math.ceil(total / 2);
+  return learnedCountForClass(className, learnedSkillIds, skillsOfClass, misc) >= Math.ceil(total / 2);
 }
 
 export interface ClassGateInput {
   learnedSkillIds: readonly string[];
   gmUnlockedClasses?: readonly string[];
   skillsOfClass: (className: string) => { id: string }[];
+  miscTalents?: MiscTalents;
 }
 
 /** Why a class is closed, or '' when it is open. */
@@ -90,13 +131,14 @@ export function classLockReason(className: string, input: ClassGateInput): strin
   if ((input.gmUnlockedClasses ?? []).includes(className)) return '';
 
   const parents = classParentMap().get(className) ?? [];
-  if (!parents.some(p => classIsHad(p, input.learnedSkillIds, input.skillsOfClass))) {
+  if (!parents.some(p => classIsHad(p, input.learnedSkillIds, input.skillsOfClass, input.miscTalents))) {
     return 'Benötigt die Hälfte der Fähigkeiten einer Vorgängerklasse';
   }
   // Connections may skip a tier; progression may not.
   for (let t = 2; t < tier; t++) {
     const hasTier = Object.entries(CLASS_DEFINITIONS)
-      .some(([name, info]) => info.tier === t && classIsHad(name, input.learnedSkillIds, input.skillsOfClass));
+      .some(([name, info]) => info.tier === t
+        && classIsHad(name, input.learnedSkillIds, input.skillsOfClass, input.miscTalents));
     if (!hasTier) return `Benötigt zuerst eine Klasse der Stufe ${t}`;
   }
   return '';
@@ -128,8 +170,9 @@ export function spentTalentPoints(
   learnedSkillIds: readonly string[],
   paid: Readonly<Record<string, number>> | undefined,
   skillById: (id: string) => SkillDefinition | undefined,
+  misc?: MiscTalents,
 ): number {
-  let spent = 0;
+  let spent = spentMiscTalentPoints(misc);
   for (const id of learnedSkillIds) {
     const recorded = paid?.[id];
     if (recorded !== undefined) { spent += recorded; continue; }

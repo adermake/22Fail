@@ -168,6 +168,39 @@
         }
       </div>
     }
+
+    <!-- Sonstiges: point sink for custom skills; each level counts towards the class bar -->
+    @if (!planMode) {
+      <div class="skill-item misc-item" [class.learned]="miscLevels > 0" [class.can-learn]="canAddMisc">
+        <div class="skill-header">
+          <div class="skill-title">
+            <span class="skill-name">Sonstiges</span>
+            @if (miscLevels > 0) { <span class="skill-level">[Stufe {{ miscLevels }}]</span> }
+          </div>
+          <div class="learned-actions">
+            @if (miscLevels > 0) {
+              <span class="learned-badge">Stufe {{ miscLevels }}</span>
+              <button class="unlearn-btn" (click)="removeMisc.emit()" title="Stufe senken">−</button>
+            }
+            @if (canAddMisc) {
+              <button class="learn-btn" [class.small]="miscLevels > 0" (click)="addMisc.emit()"
+                      [title]="'Eine Stufe für ' + miscCost + (miscCost === 1 ? ' Punkt' : ' Punkte')">
+                {{ miscLevels > 0 ? '+' : 'Steigern (' + miscCost + (miscCost === 1 ? ' Punkt)' : ' Punkte)') }}
+              </button>
+            } @else if (miscLevels === 0) {
+              <span class="locked-badge">{{ canLearnFromClass ? 'Nicht genug Punkte' : 'Gesperrt' }}</span>
+            }
+          </div>
+        </div>
+        <div class="skill-body">
+          <p class="skill-description">
+            Für Besonderes außerhalb des Baums (z.&nbsp;B. eine eigene Fähigkeit). Beliebig oft
+            steigerbar; jede Stufe kostet wie eine Fähigkeit dieser Klasse und zählt wie eine gelernte
+            Fähigkeit zum Fortschritt der Klasse.
+          </p>
+        </div>
+      </div>
+    }
   </div>
 </div>
 

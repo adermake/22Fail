@@ -131,6 +131,12 @@ export interface CharacterSheet {
    * libraries. The Schmiede offers them next to the library ones; a forged item embeds a copy.
    */
   customForgeTraits?: ForgeTrait[];
+  /**
+   * Fähigkeitenbaum "Sonstiges" per class: levels bought and the total FP paid. A point sink for
+   * custom skills; each level counts as one learned skill towards the class's half-bar.
+   * Rules: utils/skill-tree-rules.util.ts.
+   */
+  miscTalents?: Record<string, { levels: number; paid: number }>;
   /** Verbrauchte Gegenstände: consumed items waiting for the next Rast (sheet tab "Verbraucht").
    *  On Rest each entry's `onRest` block fires and the queue is emptied. */
   consumedItems?: ConsumedItemEntry[];
