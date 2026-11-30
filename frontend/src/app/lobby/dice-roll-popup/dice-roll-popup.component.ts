@@ -2,6 +2,7 @@ import { Component, Input, ChangeDetectionStrategy, OnInit, OnDestroy, OnChanges
 import { scaledVolume } from '../../shared/sound/sound-settings';
 import { CommonModule } from '@angular/common';
 import { Point } from '../../model/lobby.model';
+import { rollModeClass } from '../../utils/dice-roll-mode.util';
 
 export interface DiceRollPopup {
   id: string;
@@ -16,6 +17,8 @@ export interface DiceRollPopup {
   formula?: string;
   actionName?: string;
   actionColor?: string;
+  /** Vorteil/Nachteil label ("Vorteil+"), absent on a plain roll. */
+  rollMode?: string;
   timestamp: Date;
 }
 
@@ -47,6 +50,9 @@ const DICE_BASE_LEVEL = 0.3;
           <!-- Dice Formula -->
           <div class="popup-formula">
             {{ getFormula() }}
+            @if (popup.rollMode) {
+              <span class="roll-mode-badge" [class]="rollModeClass(popup.rollMode)">{{ popup.rollMode }}</span>
+            }
           </div>
           
           <!-- Individual Rolls -->
@@ -379,6 +385,8 @@ export class DiceRollPopupComponent implements OnInit, OnDestroy, OnChanges {
 
     return arrayBuffer;
   }
+
+  readonly rollModeClass = rollModeClass;
 
   getFormula(): string {
     if (!this.popup) return '';

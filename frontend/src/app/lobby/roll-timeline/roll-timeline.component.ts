@@ -7,6 +7,7 @@
 import { Component, Input, ChangeDetectionStrategy } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { DiceRollEvent } from '../../services/world-socket.service';
+import { rollModeClass, rollModeDiscarded } from '../../utils/dice-roll-mode.util';
 
 @Component({
   selector: 'app-roll-timeline',
@@ -43,6 +44,10 @@ import { DiceRollEvent } from '../../services/world-socket.service';
                         <span class="roll-bonus">
                           {{ getTotalBonus(roll) > 0 ? '+' : '' }}{{ getTotalBonus(roll) }}
                         </span>
+                      }
+                      @if (roll.rollMode) {
+                        <span class="roll-mode-badge" [class]="rollModeClass(roll.rollMode)">{{ roll.rollMode }}</span>
+                        <span class="roll-mode-discarded">{{ rollModeDiscarded(roll.rollModeTotals, roll.rollModeChosen) }}</span>
                       }
                     </div>
                     <div class="roll-details">
@@ -337,6 +342,9 @@ export class RollTimelineComponent {
   @Input() rolls: DiceRollEvent[] = [];
   
   collapsed = false;
+
+  readonly rollModeClass = rollModeClass;
+  readonly rollModeDiscarded = rollModeDiscarded;
 
   formatTime(timestamp: Date): string {
     const date = new Date(timestamp);

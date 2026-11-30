@@ -1176,6 +1176,7 @@ export class LobbyTokenActionsService implements OnDestroy {
       // Rebuild the statuses array (new reference) and persist like saveStatusEffects.
       let statuses = [...(this.character.statuses ?? [])];
       let changed = false;
+      const changedIdx = new Set<number>();
       for (const change of result.resourceChanges) {
         const ft = resourceMap[change.resource];
         if (ft === undefined || !change.amount) continue;
@@ -1184,15 +1185,18 @@ export class LobbyTokenActionsService implements OnDestroy {
         const max = this.trueStats.calculateResourceMax(this.character, ft);
         const newVal = this.trueStats.clampResourceCurrent(ft, (statuses[idx].statusCurrent || 0) + change.amount, max);
         statuses = statuses.map((s, i) => (i === idx ? { ...s, statusCurrent: newVal } : s));
+        changedIdx.add(idx);
         changed = true;
       }
       if (changed) {
         this.character.statuses = statuses;
         const charId = this.characterId;
         if (charId) {
-          const patch = { path: 'statuses', value: statuses };
-          this.sheetPatched.emit({ characterId: charId, patch });
-          this.charSocket.sendPatch(charId, patch);
+          this.sheetPatched.emit({ characterId: charId, patch: { path: 'statuses', value: statuses } });
+          // Only the changed values go out — the whole array from this copy reverts unseen changes.
+          for (const i of changedIdx) {
+            this.charSocket.sendPatch(charId, { path: `statuses.${i}.statusCurrent`, value: statuses[i].statusCurrent });
+          }
         }
         this.bump();
       }
@@ -1488,9 +1492,9 @@ export class LobbyTokenActionsService implements OnDestroy {
       this.character.statuses = statuses;
       const charId = this.characterId;
       if (charId) {
-        const patch = { path: 'statuses', value: statuses };
-        this.sheetPatched.emit({ characterId: charId, patch });
-        this.charSocket.sendPatch(charId, patch);
+        this.sheetPatched.emit({ characterId: charId, patch: { path: 'statuses', value: statuses } });
+        // Only the changed value goes out — the whole array from this copy reverts unseen changes.
+        this.charSocket.sendPatch(charId, { path: `statuses.${idx}.statusCurrent`, value: newVal });
       }
     } else if (type === 'mana') {
       this.tokenUpdate.emit({ currentMana: Math.max(0, this.currentResource('mana') - amount) });

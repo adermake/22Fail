@@ -4,10 +4,11 @@ import { NotificationComponent } from './shared/notification/notification.compon
 import { AuthService } from './services/auth.service';
 import { SummonEditorService } from './services/summon-editor.service';
 import { NpcEditorComponent } from './shared/npc-editor/npc-editor.component';
+import { ConnectionOverlayComponent } from './shared/connection-overlay/connection-overlay.component';
 
 @Component({
   selector: 'app-root',
-  imports: [RouterOutlet, NotificationComponent, NpcEditorComponent],
+  imports: [RouterOutlet, NotificationComponent, NpcEditorComponent, ConnectionOverlayComponent],
   templateUrl: './app.html',
   styleUrl: './app.css'
 })

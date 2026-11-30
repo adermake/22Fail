@@ -26,6 +26,10 @@ import { AdminGuard } from './admin.guard';
 import type { JsonPatch } from './data.service';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { CharacterGateway } from './character.gateway';
+import { JournalService } from './journal.service';
+import { ALL_KEYS, WriteGuardService } from './write-guard.service';
+import { approxSize, summarizeChange } from './patch-summary';
+import type { PatchAudit } from './data.service';
 import * as https from 'https';
 import * as http from 'http';
 import * as path from 'path';
@@ -44,7 +48,35 @@ export class AppController {
     private readonly stressTestService: StressTestService,
     private readonly characterGateway: CharacterGateway, // Add this
     private readonly usersService: UsersService,
+    private readonly journal: JournalService,
+    private readonly guard: WriteGuardService,
   ) {}
+
+  /**
+   * Journal a whole-document overwrite. These replace everything other clients wrote since the
+   * sender loaded the document, so the summary (depth 2: `statuses[Leben].statusCurrent: …`)
+   * is what shows a full save rolling something back.
+   */
+  private journalFullSave(
+    ev: string,
+    who: Record<string, unknown>,
+    target: Record<string, unknown>,
+    beforeJson: string | null,
+    body: unknown,
+  ): void {
+    let before: unknown = null;
+    try {
+      before = beforeJson ? JSON.parse(beforeJson) : null;
+    } catch {
+      /* unreadable previous version */
+    }
+    const summary = before
+      ? summarizeChange(before, body, '', 2)
+      : undefined;
+    this.journal.logWrite(ev, { ...who, ...target, created: !before }, summary, {
+      bytes: approxSize(body),
+    });
+  }
 
   /** Helps debug 413 upload errors (compare with nginx client_max_body_size). */
   @Get('health/upload-limits')
@@ -241,14 +273,15 @@ export class AppController {
   @Get('characters/:id')
   getCharacter(@Param('id') id: string): any {
     const sheetJson = this.dataService.getCharacter(id);
-    console.log('LOADING CHARACTER: ' + id);
     if (!sheetJson) {
       // Character not found → send null
-      console.log('Character not found: ' + id);
       return null;
     }
-
-    return JSON.parse(sheetJson); // existing character
+    // `__rev`: the revision this copy reflects — sent back with whole-list writes (WriteGuardService).
+    return {
+      ...JSON.parse(sheetJson),
+      __rev: this.guard.stamp(WriteGuardService.characterKey(id)),
+    };
   }
 
   @Get('characters')
@@ -279,9 +312,19 @@ export class AppController {
       if (!controllers.includes(caller.id))
         body.controllerUserIds = [...controllers, caller.id];
     }
-    console.log('SAVED ' + id);
+    this.journalFullSave(
+      'characterFullSave',
+      this.journal.whoRest(userId, userCode),
+      { characterId: id },
+      this.dataService.getCharacter(id),
+      body,
+    );
+    if (body && typeof body === 'object') delete body.__rev;
     this.dataService.saveCharacter(id, JSON.stringify(body));
-    return { success: true };
+    // Replaces everything: any whole-list write based on an older copy is stale now. The saver
+    // gets the new revision back — its own copy IS the new state.
+    const rev = this.guard.record(WriteGuardService.characterKey(id), ALL_KEYS, 'rest');
+    return { success: true, rev };
   }
 
   /** Admin: set exactly which users control a character. */
@@ -356,12 +399,20 @@ export class AppController {
   }
 
   @Patch('characters/:id')
-  applyPatch(@Param('id') id: string, @Body() patch: JsonPatch): any {
-    // The patch body is logged by path only: an inventory patch carries the whole array, and a
-    // spell or item patch can carry a base64 drawing with it.
-    console.log('PATCH', id, patch?.path);
-
-    const updatedSheet = this.dataService.applyPatchToCharacter(id, patch);
+  applyPatch(
+    @Param('id') id: string,
+    @Body() patch: JsonPatch,
+    @Headers('x-user-id') userId?: string,
+    @Headers('x-user-code') userCode?: string,
+  ): any {
+    // Never log the body: an inventory patch carries the whole array, a spell or item patch can
+    // carry a base64 drawing. The journal gets a before → after summary.
+    const audit: PatchAudit = {};
+    const updatedSheet = this.dataService.applyPatchToCharacter(id, patch, audit);
+    this.journal.logWrite('characterPatch', {
+      ...this.journal.whoRest(userId, userCode),
+      characterId: id,
+    }, audit.summary, { bytes: approxSize(patch?.value) });
 
     if (!updatedSheet) {
       return { success: false, error: 'Character not found' };
@@ -636,13 +687,13 @@ export class AppController {
   @Get('worlds/:name')
   getWorld(@Param('name') name: string): any {
     const worldJson = this.dataService.getWorld(name);
-    console.log('LOADING WORLD: ' + name);
     if (!worldJson) {
-      console.log('World not found: ' + name);
       return null;
     }
-    console.log('World loaded successfully: ' + name);
-    return JSON.parse(worldJson);
+    return {
+      ...JSON.parse(worldJson),
+      __rev: this.guard.stamp(WriteGuardService.worldKey(name)),
+    };
   }
 
   @Post('worlds/:name')
@@ -657,16 +708,35 @@ export class AppController {
     if (caller && body && typeof body === 'object' && !body.ownerUserId) {
       body.ownerUserId = caller.id;
     }
-    console.log('SAVING WORLD ' + name);
+    this.journalFullSave(
+      'worldFullSave',
+      this.journal.whoRest(userId, userCode),
+      { world: name },
+      this.dataService.getWorld(name),
+      body,
+    );
+    if (body && typeof body === 'object') delete body.__rev;
     this.dataService.saveWorld(name, JSON.stringify(body));
-    return { success: true };
+    const rev = this.guard.record(WriteGuardService.worldKey(name), ALL_KEYS, 'rest');
+    return { success: true, rev };
   }
 
   @Patch('worlds/:name')
-  applyWorldPatch(@Param('name') name: string, @Body() patch: JsonPatch): any {
-    console.log('PATCH WORLD', name, patch?.path);
-
-    const updatedWorld = this.dataService.applyPatchToWorld(name, patch);
+  applyWorldPatch(
+    @Param('name') name: string,
+    @Body() patch: JsonPatch,
+    @Headers('x-user-id') userId?: string,
+    @Headers('x-user-code') userCode?: string,
+  ): any {
+    const audit: PatchAudit = {};
+    const updatedWorld = this.dataService.applyPatchToWorld(name, patch, audit);
+    if (updatedWorld) {
+      this.guard.record(WriteGuardService.worldKey(name), WriteGuardService.topOf(patch.path), 'rest');
+    }
+    this.journal.logWrite('worldPatch', {
+      ...this.journal.whoRest(userId, userCode),
+      world: name,
+    }, audit.summary, { bytes: approxSize(patch?.value) });
 
     if (!updatedWorld) {
       return { success: false, error: 'World not found' };
@@ -709,8 +779,28 @@ export class AppController {
   }
 
   @Post('worlds/:worldName/lobby')
-  saveLobby(@Param('worldName') worldName: string, @Body() body: any): any {
+  saveLobby(
+    @Param('worldName') worldName: string,
+    @Body() body: any,
+    @Headers('x-user-id') userId?: string,
+    @Headers('x-user-code') userCode?: string,
+  ): any {
+    // The socket-down fallback: overwrites every map in the body with this client's copy.
+    const who = this.journal.whoRest(userId, userCode);
+    const maps: Record<string, unknown> = body?.maps ?? {};
+    for (const mapId of Object.keys(maps)) {
+      const m = maps[mapId] as Record<string, unknown> | null;
+      if (m && typeof m === 'object') delete m['__rev'];
+      const before = this.dataService.getMap(worldName, mapId);
+      this.journalFullSave(
+        'lobbyFullSave', who, { world: worldName, mapId },
+        before ? JSON.stringify(before) : null, maps[mapId],
+      );
+    }
     const lobby = this.dataService.saveLobby(worldName, body);
+    for (const mapId of Object.keys(maps)) {
+      this.guard.record(WriteGuardService.mapKey(worldName, mapId), ALL_KEYS, 'rest');
+    }
     return lobby;
   }
 
@@ -733,7 +823,7 @@ export class AppController {
     if (!map) {
       return null;
     }
-    return map;
+    return { ...map, __rev: this.guard.stamp(WriteGuardService.mapKey(worldName, mapId)) };
   }
 
   @Post('worlds/:worldName/lobby/maps/:mapId')
@@ -741,8 +831,17 @@ export class AppController {
     @Param('worldName') worldName: string,
     @Param('mapId') mapId: string,
     @Body() body: any,
+    @Headers('x-user-id') userId?: string,
+    @Headers('x-user-code') userCode?: string,
   ): any {
+    const before = this.dataService.getMap(worldName, mapId);
+    this.journalFullSave(
+      'mapFullSave', this.journal.whoRest(userId, userCode), { world: worldName, mapId },
+      before ? JSON.stringify(before) : null, body,
+    );
+    if (body && typeof body === 'object') delete body.__rev;
     const map = this.dataService.saveMap(worldName, mapId, body);
+    this.guard.record(WriteGuardService.mapKey(worldName, mapId), ALL_KEYS, 'rest');
     return map;
   }
 

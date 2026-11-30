@@ -19,6 +19,7 @@ import { CharacterSheet, createEmptySheet } from '../../model/character-sheet-mo
 import { NpcStatblock } from '../../model/npc-statblock.model';
 import { Token, TokenStatusEffect, LinkedTokenType } from '../../model/lobby.model';
 import { DiceRollEvent, WorldSocketService } from '../../services/world-socket.service';
+import { rollModeClass, rollModeDiscarded } from '../../utils/dice-roll-mode.util';
 import { TrueStatsService } from '../../services/true-stats.service';
 import { FormulaType } from '../../model/formula-type.enum';
 import { SkillBlock } from '../../model/skill-block.model';
@@ -89,6 +90,10 @@ const PANEL_TAB_KEY = 'lobby:panel-tab';
           <div class="roll-meta">
             <span class="roll-char">{{ roll.characterName }}</span>
             @if (roll.actionName) { <span class="roll-action-name">{{ roll.actionName }}</span> }
+            @if (roll.rollMode) {
+              <span class="roll-mode-badge" [class]="rollModeClass(roll.rollMode)"
+                    [title]="rollModeDiscarded(roll.rollModeTotals, roll.rollModeChosen)">{{ roll.rollMode }}</span>
+            }
             <span class="roll-time">{{ formatTime(roll.timestamp) }}</span>
           </div>
           <div class="roll-dice-row">
@@ -435,6 +440,10 @@ const PANEL_TAB_KEY = 'lobby:panel-tab';
               <div class="roll-meta">
                 <span class="roll-char">{{ roll.characterName }}</span>
                 @if (roll.actionName) { <span class="roll-action-name">{{ roll.actionName }}</span> }
+                @if (roll.rollMode) {
+                  <span class="roll-mode-badge" [class]="rollModeClass(roll.rollMode)"
+                        [title]="rollModeDiscarded(roll.rollModeTotals, roll.rollModeChosen)">{{ roll.rollMode }}</span>
+                }
                 <span class="roll-time">{{ formatTime(roll.timestamp) }}</span>
               </div>
               <div class="roll-dice-row">
@@ -2234,9 +2243,10 @@ export class LobbyCharacterPanelComponent implements OnChanges, AfterViewInit {
       if (idx < 0 || !charId) return;
       const statuses = this.character.statuses.map((s, i) => (i === idx ? { ...s, statusCurrent: value } : s));
       this.character.statuses = statuses;
-      const patch = { path: 'statuses', value: statuses };
-      this.sheetPatched.emit({ characterId: charId, patch });
-      this.charSocket.sendPatch(charId, patch);
+      this.sheetPatched.emit({ characterId: charId, patch: { path: 'statuses', value: statuses } });
+      // Only the one value goes out. The whole `statuses` array from this panel's copy would put
+      // back any Leben/Mana/Ausdauer change it had not seen yet (a potion on the sheet, a rest).
+      this.charSocket.sendPatch(charId, { path: `statuses.${idx}.statusCurrent`, value });
       this.cdr.markForCheck();
       return;
     }
@@ -2542,6 +2552,9 @@ export class LobbyCharacterPanelComponent implements OnChanges, AfterViewInit {
     }
     return null;
   }
+
+  readonly rollModeClass = rollModeClass;
+  readonly rollModeDiscarded = rollModeDiscarded;
 
   formatTime(timestamp: Date): string {
     const diff = Date.now() - new Date(timestamp).getTime();

@@ -601,6 +601,8 @@ export class DiceRollerComponent implements OnInit, OnDestroy {
         timestamp: roll.timestamp,
         isSecret: roll.isSecret || false,
         rollMode: roll.rollMode ? rollModeLabel(roll.rollMode) : undefined,
+        rollModeTotals: roll.advantageTotals,
+        rollModeChosen: roll.chosenAdvantageIndex,
       };
       this.worldSocket.sendDiceRoll(rollEvent);
     }

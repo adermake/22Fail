@@ -578,7 +578,10 @@
             @let appliedLevel = getAppliedLevel(trait);
             <div class="picker-trait-card" [class.tc-maxed]="appliedLevel >= trait.maxLevel">
               <div class="ptc-header">
-                <span class="ptc-name">{{ trait.name }}</span>
+                <span class="ptc-name">
+                  {{ trait.name }}
+                  @if (isCustomTrait(trait)) { <span class="ptc-custom" title="Eigenes Merkmal dieses Charakters">Eigen</span> }
+                </span>
                 <span class="ptc-cost" [class.unaffordable]="!canAddTrait(trait)">
                   {{ effectiveTraitCost(trait) }}&thinsp;SP
                   @if (traitDiscount > 0) { <span class="ptc-orig-cost">({{ trait.schmiedepunktKosten }})</span> }

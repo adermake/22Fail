@@ -7019,6 +7019,7 @@ export class LobbyGridComponent implements AfterViewInit, OnChanges, OnDestroy {
       formula?: string;
       actionName?: string;
       actionColor?: string;
+      rollMode?: string;
     }
   ): void {
     // Find the token for this character
@@ -7042,6 +7043,7 @@ export class LobbyGridComponent implements AfterViewInit, OnChanges, OnDestroy {
       formula: roll.formula,
       actionName: roll.actionName,
       actionColor: roll.actionColor,
+      rollMode: roll.rollMode,
       timestamp: new Date()
     };
 

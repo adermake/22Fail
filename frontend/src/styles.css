@@ -254,6 +254,14 @@ label {
 .dice-bad  { color: #f87171; }
 .dice-zero { color: var(--text-muted, #9ca3af); }
 
+/* Vorteil/Nachteil badge in dice histories and roll popups (colour from .dice-good/.dice-bad). */
+.roll-mode-badge {
+  display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 8px;
+  font-size: 0.72em; font-weight: 600; line-height: 1.5; vertical-align: middle;
+  border: 1px solid currentColor; background: color-mix(in srgb, currentColor 12%, transparent);
+}
+.roll-mode-discarded { margin-left: 6px; font-size: 0.72em; opacity: 0.6; }
+
 /* ── Knowledge tier selector (Geheim / Unbekannt / Bekannt) ──
    Used by every craft-knowledge editor (material, forge trait, ingredient, extractor, brew trait). */
 .kt-field { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }

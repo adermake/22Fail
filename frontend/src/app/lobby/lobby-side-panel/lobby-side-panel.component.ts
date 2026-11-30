@@ -9,6 +9,7 @@ import { Component, Input, Output, EventEmitter, ChangeDetectionStrategy, signal
 import { CommonModule } from '@angular/common';
 import { LobbyLayerPanelComponent } from '../lobby-layer-panel/lobby-layer-panel.component';
 import { DiceRollEvent } from '../../services/world-socket.service';
+import { rollModeClass, rollModeDiscarded } from '../../utils/dice-roll-mode.util';
 import { Layer, LayerType } from '../../model/lobby.model';
 
 type PanelTab = 'layers' | 'rolls';
@@ -87,6 +88,10 @@ type PanelTab = 'layers' | 'rolls';
                           <span class="roll-bonus">
                             {{ getTotalBonus(roll) > 0 ? '+' : '' }}{{ getTotalBonus(roll) }}
                           </span>
+                        }
+                        @if (roll.rollMode) {
+                          <span class="roll-mode-badge" [class]="rollModeClass(roll.rollMode)">{{ roll.rollMode }}</span>
+                          <span class="roll-mode-discarded">{{ rollModeDiscarded(roll.rollModeTotals, roll.rollModeChosen) }}</span>
                         }
                       </div>
                       <div class="roll-details">
@@ -479,6 +484,9 @@ export class LobbySidePanelComponent {
   @Output() layerAdd = new EventEmitter<LayerType>();
 
   activeTab = signal<PanelTab>('layers');
+
+  readonly rollModeClass = rollModeClass;
+  readonly rollModeDiscarded = rollModeDiscarded;
 
   formatTime(timestamp: Date): string {
     const now = new Date();

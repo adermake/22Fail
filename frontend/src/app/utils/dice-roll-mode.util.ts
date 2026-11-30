@@ -36,3 +36,19 @@ export function chooseRollSet(totals: number[], mode: RollMode): number {
 export function rollModeLabel(mode: RollMode): string {
   return ROLL_MODES.find(m => m.id === mode)?.label ?? 'Normal';
 }
+
+/**
+ * Display helpers for a broadcast roll, whose mode arrives as its label ("Vorteil+").
+ * Vorteil helps (lower is better) → `dice-good`; Nachteil hurts → `dice-bad`.
+ */
+export function rollModeClass(label: string | undefined): string {
+  if (!label) return '';
+  return label.startsWith('Vorteil') ? 'dice-good' : label.startsWith('Nachteil') ? 'dice-bad' : '';
+}
+
+/** "verworfen: 14, 11" — the totals of the sets that did NOT count. Empty when unknown. */
+export function rollModeDiscarded(totals: number[] | undefined, chosen: number | undefined): string {
+  if (!totals || totals.length < 2 || chosen === undefined) return '';
+  const rest = totals.filter((_, i) => i !== chosen);
+  return rest.length ? `verworfen: ${rest.join(', ')}` : '';
+}

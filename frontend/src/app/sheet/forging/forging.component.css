@@ -1414,3 +1414,10 @@ input[type=number] { -moz-appearance: textfield; appearance: textfield; }
 .wt-dmg-btn:disabled { cursor: default; }
 
 .wt-extra-effect { color: var(--text-muted, #9ca3af); }
+
+/* Eigenes Merkmal des Charakters (Wissen → Merkmale) */
+.ptc-custom {
+  margin-left: 4px; padding: 0 5px; border-radius: 6px; font-size: 0.68em; font-weight: 700;
+  vertical-align: middle; color: var(--accent, #8b5cf6); border: 1px solid var(--accent, #8b5cf6);
+  background: color-mix(in srgb, var(--accent, #8b5cf6) 15%, transparent);
+}

@@ -22,18 +22,20 @@
         <input class="w-tiny" type="number" [(ngModel)]="edit.schmiedepunktKosten" min="1" />
       </div>
 
-      <!-- Knowledge tier -->
-      <div class="toggle-row">
-        <label class="kt-field">
-          <span class="kt-label">Wissensstufe</span>
-          <select class="kt-select" [ngModel]="tier" (ngModelChange)="setTier($event)">
-            @for (t of knowledgeTiers; track t.value) {
-              <option [value]="t.value">{{ t.label }}</option>
-            }
-          </select>
-          <span class="kt-hint">{{ tierHint }}</span>
-        </label>
-      </div>
+      <!-- Knowledge tier (library Merkmale only — a personal one is known to its character) -->
+      @if (!personal) {
+        <div class="toggle-row">
+          <label class="kt-field">
+            <span class="kt-label">Wissensstufe</span>
+            <select class="kt-select" [ngModel]="tier" (ngModelChange)="setTier($event)">
+              @for (t of knowledgeTiers; track t.value) {
+                <option [value]="t.value">{{ t.label }}</option>
+              }
+            </select>
+            <span class="kt-hint">{{ tierHint }}</span>
+          </label>
+        </div>
+      }
 
       <!-- Applies to -->
       <div class="form-row">
@@ -81,23 +83,25 @@
     </div>
 
     <!-- Right: what it actually does -->
-    <div class="col-script">
-      <label class="script-label">
-        Wirkung <span class="hint">— optional. Ohne Skript bleibt das Merkmal reiner Text.</span>
-      </label>
-      <p class="script-hint">
-        L&auml;uft, solange der geschmiedete Gegenstand ausger&uuml;stet ist.
-        <code>item.effectivity</code> &auml;ndert den <b>Gegenstand</b>, ein blo&szlig;es
-        <code>speed</code> den <b>Tr&auml;ger</b>. <code>merkmalLevel</code> ist die Stufe dieses
-        Merkmals &mdash; dasselbe wie <code>[L]</code> im Text links.
-      </p>
-      <div class="script-host">
-        <app-script-editor
-          [value]="edit.script || ''"
-          (valueChange)="edit.script = $event">
-        </app-script-editor>
+    @if (allowScript) {
+      <div class="col-script">
+        <label class="script-label">
+          Wirkung <span class="hint">— optional. Ohne Skript bleibt das Merkmal reiner Text.</span>
+        </label>
+        <p class="script-hint">
+          L&auml;uft, solange der geschmiedete Gegenstand ausger&uuml;stet ist.
+          <code>item.effectivity</code> &auml;ndert den <b>Gegenstand</b>, ein blo&szlig;es
+          <code>speed</code> den <b>Tr&auml;ger</b>. <code>merkmalLevel</code> ist die Stufe dieses
+          Merkmals &mdash; dasselbe wie <code>[L]</code> im Text links.
+        </p>
+        <div class="script-host">
+          <app-script-editor
+            [value]="edit.script || ''"
+            (valueChange)="edit.script = $event">
+          </app-script-editor>
+        </div>
       </div>
-    </div>
+    }
 
   </div>
 

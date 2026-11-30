@@ -541,10 +541,30 @@ export class LobbyComponent implements OnInit, OnDestroy {
             diceCount: roll.diceCount,
             rolls: roll.rolls,
             total: roll.result,
-            bonuses: roll.bonuses
+            bonuses: roll.bonuses,
+            rollMode: roll.rollMode,
           });
         }
 
+        this.cdr.markForCheck();
+      })
+    );
+
+    // Rolls this tab missed (it was reconnecting or not open yet) come from the server's history.
+    // Merged by id, no popups; a local "Verlauf leeren" stays respected.
+    this.subscriptions.push(
+      this.worldSocket.diceHistory$.subscribe((rolls) => {
+        const clearedAt = this.rollHistoryClearedAt();
+        const known = new Set(this.rollHistory().map(r => r.id));
+        const missed = rolls
+          .filter(r => r && !known.has(r.id) && new Date(r.timestamp).getTime() > clearedAt)
+          .map(r => ({ ...r, characterName: this.visibleNameForCharacterId(r.characterId, r.characterName) }));
+        if (!missed.length) return;
+        this.rollHistory.update(history =>
+          [...missed, ...history]
+            .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+            .slice(0, ROLL_HISTORY_LIMIT));
+        this.saveRollHistory();
         this.cdr.markForCheck();
       })
     );
@@ -1058,8 +1078,20 @@ export class LobbyComponent implements OnInit, OnDestroy {
   /** Clear the stored dice history for this world. */
   clearRollHistory(): void {
     this.rollHistory.set([]);
-    try { localStorage.removeItem(this.rollHistoryKey(this.worldName())); } catch { /* ignore */ }
+    try {
+      localStorage.removeItem(this.rollHistoryKey(this.worldName()));
+      // The server keeps its own history; without this mark the next sync would refill the list.
+      localStorage.setItem(`${this.rollHistoryKey(this.worldName())}:clearedAt`, String(Date.now()));
+    } catch { /* ignore */ }
     this.cdr.markForCheck();
+  }
+
+  private rollHistoryClearedAt(): number {
+    try {
+      return Number(localStorage.getItem(`${this.rollHistoryKey(this.worldName())}:clearedAt`)) || 0;
+    } catch {
+      return 0;
+    }
   }
 
   // ============================================

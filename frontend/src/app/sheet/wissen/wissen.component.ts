@@ -10,7 +10,9 @@ import { JsonPatch } from '../../model/json-patch.model';
 import { RunesComponent } from '../../shared/runes/runes.component';
 import { AssetBrowserApiService } from '../../services/asset-browser-api.service';
 import { AssetFile } from '../../model/asset-browser.model';
-import { MaterialBlock, ForgeTrait } from '../../model/forging.model';
+import { MaterialBlock, ForgeTrait, createEmptyForgeTrait } from '../../model/forging.model';
+import { ForgeTraitEditorComponent } from '../../shared/forge-trait-editor/forge-trait-editor.component';
+import { AuthService } from '../../services/auth.service';
 import { IngredientBlock, ExtractorBlock, BREW_SLOT_LABELS } from '../../model/brewing.model';
 import { SoulBlock, effectiveSoulStats } from '../../model/soul-block.model';
 import { NPC_STAT_KEYS, NpcStatKey } from '../../model/npc-statblock.model';
@@ -21,7 +23,7 @@ import {
 @Component({
   selector: 'app-wissen',
   standalone: true,
-  imports: [CommonModule, RunesComponent],
+  imports: [CommonModule, RunesComponent, ForgeTraitEditorComponent],
   templateUrl: './wissen.component.html',
   styleUrl: './wissen.component.css',
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -160,6 +162,61 @@ export class WissenComponent implements OnInit {
 
   setTab(tab: 'runes' | 'souls' | 'materials' | 'traits' | 'ingredients' | 'extractors'): void {
     this.activeTab = tab;
+  }
+
+  // ─── Eigene Schmiedemerkmale ─────────────────────────────────────────────────
+  // Stored on the sheet (`customForgeTraits`) and offered by the Schmiede next to the library ones.
+
+  private auth = inject(AuthService);
+  /** Only the GM may give a personal Merkmal a script (real stat changes while worn). */
+  readonly canScript = this.auth.isAdmin;
+
+  /** The Merkmal open in the editor; `isNew` decides append vs. replace. */
+  editingTrait: ForgeTrait | null = null;
+  private editingIsNew = false;
+
+  get customTraits(): ForgeTrait[] { return this.sheet.customForgeTraits ?? []; }
+  get editingTitle(): string { return this.editingIsNew ? 'Neues eigenes Merkmal' : 'Merkmal bearbeiten'; }
+
+  newCustomTrait(): void {
+    this.editingTrait = { ...createEmptyForgeTrait(), id: `ctrait_${Date.now()}_${Math.random().toString(36).slice(2, 8)}` };
+    this.editingIsNew = true;
+  }
+
+  editCustomTrait(trait: ForgeTrait): void {
+    this.editingTrait = trait;
+    this.editingIsNew = false;
+  }
+
+  closeTraitEditor(): void {
+    this.editingTrait = null;
+  }
+
+  saveCustomTrait(trait: ForgeTrait): void {
+    // A player-made Merkmal is known to its character only; keep it out of every tier logic.
+    // A script the GM added survives a player's later text edit: the editor hides the field for
+    // players but carries the value through untouched.
+    const clean: ForgeTrait = { ...trait, isPublic: false, knowledgeTier: undefined };
+    if (this.editingIsNew) {
+      // An append: cannot overwrite a Merkmal added elsewhere at the same moment. Not added to
+      // the local list here — the store applies the patch to this same sheet, which would
+      // show it twice.
+      this.patch.emit({ path: '/customForgeTraits/-', value: clean });
+    } else {
+      const next = this.customTraits.map(t => (t.id === clean.id ? clean : t));
+      this.sheet.customForgeTraits = next;
+      this.patch.emit({ path: 'customForgeTraits', value: next });
+    }
+    this.editingTrait = null;
+    this.cdr.markForCheck();
+  }
+
+  deleteCustomTrait(trait: ForgeTrait): void {
+    if (!confirm(`Merkmal „${trait.name}" löschen? Bereits geschmiedete Gegenstände behalten es.`)) return;
+    const next = this.customTraits.filter(t => t.id !== trait.id);
+    this.sheet.customForgeTraits = next;
+    this.patch.emit({ path: 'customForgeTraits', value: next });
+    this.cdr.markForCheck();
   }
 
   get runeCount(): number { return (this.sheet.runes || []).length; }

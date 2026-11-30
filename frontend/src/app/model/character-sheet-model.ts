@@ -11,6 +11,7 @@ import { SoulBlock } from './soul-block.model';
 import { CompanionBlock } from './companion-block.model';
 import { PendingGrant } from './gm-desk.model';
 import { TalentStatKey } from '../data/talent-definitions';
+import type { ForgeTrait } from './forging.model';
 
 export interface SheetTrashItem {
   type: 'item' | 'equipment' | 'rune' | 'spell' | 'skill';
@@ -124,6 +125,12 @@ export interface CharacterSheet {
   knownIngredientIds?: string[];   // IDs of brew ingredients (Wirkstoffe)
   knownExtractorIds?: string[];    // IDs of extractors
   knownBrewTraitIds?: string[];    // IDs of brew traits (Braumerkmale)
+  /**
+   * Schmiedemerkmale this character made up itself (Wissen → Merkmale → "Eigenes Merkmal").
+   * Stored here, not in a library: they belong to this one character and players cannot write
+   * libraries. The Schmiede offers them next to the library ones; a forged item embeds a copy.
+   */
+  customForgeTraits?: ForgeTrait[];
   /** Verbrauchte Gegenstände: consumed items waiting for the next Rast (sheet tab "Verbraucht").
    *  On Rest each entry's `onRest` block fires and the queue is emptied. */
   consumedItems?: ConsumedItemEntry[];

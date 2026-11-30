@@ -8,9 +8,13 @@ import {
   OnGatewayDisconnect,
 } from '@nestjs/websockets';
 import { Server, Socket } from 'socket.io';
-import { DataService, JsonPatch } from './data.service';
+import { DataService, JsonPatch, PatchAudit } from './data.service';
 import { LobbyIndexOp } from './lobby-index';
 import { SOCKET_MAX_BUFFER_BYTES } from './socket-options';
+import { JournalService } from './journal.service';
+import { MAP_LIST_PATHS, TokenOp } from './token-ops';
+import { approxSize } from './patch-summary';
+import { RevStamp, WriteGuardService } from './write-guard.service';
 
 @WebSocketGateway({
   cors: { origin: '*' }, // for dev, restrict later
@@ -47,14 +51,16 @@ export class BattleMapGateway
     >
   >();
 
-  constructor(private readonly dataService: DataService) {}
+  constructor(
+    private readonly dataService: DataService,
+    private readonly journal: JournalService,
+    private readonly guard: WriteGuardService,
+  ) {}
 
-  handleConnection(client: Socket) {
-    console.log('Client connected to battlemap gateway:', client.id);
-  }
+  // Connects/disconnects are journaled once, with reason, by DiagnosticsGateway.
+  handleConnection() {}
 
   handleDisconnect(client: Socket) {
-    console.log('Client disconnected from battlemap gateway:', client.id);
     // Clean up any active measurements for this client and notify map rooms
     for (const [mapId, measurements] of this.activeMeasurements.entries()) {
       if (measurements.has(client.id)) {
@@ -85,7 +91,7 @@ export class BattleMapGateway
   ) {
     const room = `lobby-${data.worldName}`;
     client.join(room);
-    console.log(`Client ${client.id} joined lobby for world ${data.worldName}`);
+    this.journal.log('join', { ...this.journal.who(client), room });
   }
 
   // Join a specific map room within a lobby
@@ -101,22 +107,33 @@ export class BattleMapGateway
       if (joined.startsWith('map-') && joined !== room) client.leave(joined);
     }
     client.join(room);
-    console.log(
-      `Client ${client.id} joined map ${data.mapId} in world ${data.worldName}`,
-    );
+    this.journal.log('join', { ...this.journal.who(client), room, world: data.worldName });
   }
 
   /** Map management (folders, order, rename, delete, send players, background) — server-owned. */
   @SubscribeMessage('lobbyIndexOp')
   handleLobbyIndexOp(
     @MessageBody() data: { worldName: string; op: LobbyIndexOp },
+    @ConnectedSocket() client: Socket,
   ) {
     if (!data?.worldName || !data.op) return;
     const result = this.dataService.applyLobbyIndexOp(data.worldName, data.op);
+    const op = data.op as unknown as Record<string, unknown>;
+    this.journal.log('lobbyIndexOp', {
+      ...this.journal.who(client),
+      world: data.worldName,
+      op: op['type'],
+      mapId: op['mapId'],
+      characterIds: op['characterIds'],
+      applied: !!result,
+    });
     if (!result) return;
     this.server.to(`lobby-${data.worldName}`).emit('lobbyIndexChanged', result.index);
     for (const { mapId, patch } of result.mapPatches) {
-      this.server.to(`map-${mapId}`).emit('battleMapPatched', { ...patch, mapId });
+      const rev = this.guard.record(
+        WriteGuardService.mapKey(data.worldName, mapId), WriteGuardService.topOf(patch.path), 'server',
+      );
+      this.server.to(`map-${mapId}`).emit('battleMapPatched', { ...patch, mapId, rev });
     }
   }
 
@@ -137,29 +154,114 @@ export class BattleMapGateway
   @SubscribeMessage('patchBattleMap')
   handlePatch(
     @MessageBody()
-    data: { worldName: string; battleMapId: string; patch: JsonPatch },
+    data: {
+      worldName: string; battleMapId: string; patch: JsonPatch; opId?: string; baseRev?: RevStamp;
+    },
     @ConnectedSocket() client: Socket,
   ) {
     /*
-     * Deliberately NOT logging `data`.
-     *
-     * A lobby patch carries whole arrays — every stroke on the map, and `drawBitmaps` holding
-     * base64 PNGs. Printing it serialised megabytes into the pm2 log on every stroke, which is
-     * a synchronous write on the same thread that serves every other request, and buried any
-     * log line worth reading. The path is hot; keep it silent.
+     * Never console-log `data`: a lobby patch can carry every stroke and base64 PNG on the map.
+     * The journal gets a before → after summary with the sender instead.
      */
-    const { worldName, battleMapId, patch } = data;
+    const { worldName, battleMapId, patch, opId, baseRev } = data;
+    if (!worldName || !battleMapId || !patch) return;
+    const started = Date.now();
+    const docKey = WriteGuardService.mapKey(worldName, battleMapId);
+    const top = WriteGuardService.topOf(patch.path);
+    const who = {
+      ...this.journal.who(client),
+      world: worldName,
+      mapId: battleMapId,
+      opId,
+      inRoom: client.rooms.has(`map-${battleMapId}`),
+    };
 
-    this.dataService.applyPatchToMap(worldName, battleMapId, patch);
+    // A replaced list/object built on an outdated copy would undo someone else's change.
+    const structural = WriteGuardService.isStructural(patch);
+    const verdict = structural ? this.guard.check(docKey, top, baseRev, client.id) : 'ok';
+    if (verdict === 'stale') {
+      const stamp = this.guard.stamp(docKey);
+      this.journal.warn('writeRejected', { ...who, doc: 'map', path: top, baseRev, rev: stamp },
+        `${String(who.user ?? who.sid)}: stale ${top} write on map ${battleMapId} refused`);
+      client.emit('writeRejected', {
+        doc: 'map', mapId: battleMapId, path: top, opId,
+        value: this.dataService.mapValue(worldName, battleMapId, top), rev: stamp,
+      });
+      return;
+    }
+
+    const audit: PatchAudit = {};
+    this.dataService.applyPatchToMap(worldName, battleMapId, patch, audit);
+    const rev = this.guard.record(docKey, top, client.id);
+
+    this.journal.logWrite('mapPatch', who, audit.summary, {
+      bytes: approxSize(patch?.value),
+      ms: Date.now() - started,
+      rev: rev.rev,
+      ...(structural && verdict === 'unguarded' ? { unguarded: true } : {}),
+    });
 
     // Broadcast patch to all clients in the same map room. The map id travels with it so a client
-    // mid-switch can tell a patch for the old map from one for the new.
+    // mid-switch can tell a patch for the old map from one for the new; the op id lets the sender
+    // recognise its own echo (an id-set hash could not tell two token moves apart).
     const mapRoom = `map-${battleMapId}`;
-    this.server.to(mapRoom).emit('battleMapPatched', { ...patch, mapId: battleMapId });
+    this.server.to(mapRoom).emit('battleMapPatched', { ...patch, mapId: battleMapId, opId, rev });
 
     // Also broadcast to legacy battlemap room for backward compatibility
     const battleMapRoom = `battlemap-${battleMapId}`;
     this.server.to(battleMapRoom).emit('battleMapPatched', patch);
+  }
+
+  /** Field-level token changes (see token-ops.ts) — what token moves and edits now send. */
+  @SubscribeMessage('tokenOps')
+  handleTokenOps(
+    @MessageBody()
+    data: { worldName: string; mapId: string; ops: TokenOp[]; opId?: string },
+    @ConnectedSocket() client: Socket,
+  ) {
+    const { worldName, mapId, ops, opId } = data ?? ({} as typeof data);
+    this.applyListOps(client, worldName, mapId, 'tokens', ops, opId);
+  }
+
+  /** Per-element changes to any other map list: strokes, bitmaps, fog, images, layers, tiles, walls. */
+  @SubscribeMessage('listOps')
+  handleListOps(
+    @MessageBody()
+    data: { worldName: string; mapId: string; path: string; ops: TokenOp[]; opId?: string },
+    @ConnectedSocket() client: Socket,
+  ) {
+    const { worldName, mapId, path, ops, opId } = data ?? ({} as typeof data);
+    this.applyListOps(client, worldName, mapId, path, ops, opId);
+  }
+
+  /**
+   * Ops say exactly which elements change, so they are never refused as stale — they cannot undo
+   * anything they do not name. They still bump the revision, so a stale whole-list write that
+   * arrives afterwards is caught.
+   */
+  private applyListOps(
+    client: Socket, worldName: string, mapId: string, path: string, ops: TokenOp[], opId?: string,
+  ): void {
+    if (!worldName || !mapId || !MAP_LIST_PATHS.has(path) || !Array.isArray(ops)) return;
+    const started = Date.now();
+    const audit: PatchAudit = {};
+    const ok = this.dataService.applyListOpsToMap(worldName, mapId, path, ops, audit);
+    const rev = ok
+      ? this.guard.record(WriteGuardService.mapKey(worldName, mapId), path, client.id)
+      : undefined;
+    this.journal.logWrite(path === 'tokens' ? 'tokenOps' : 'listOps', {
+      ...this.journal.who(client),
+      world: worldName,
+      mapId,
+      opId,
+      inRoom: client.rooms.has(`map-${mapId}`),
+    }, audit.summary, { ops: ops.length, ok, ms: Date.now() - started, rev: rev?.rev });
+    if (!ok) return;
+    if (path === 'tokens') {
+      this.server.to(`map-${mapId}`).emit('mapTokenOps', { mapId, ops, opId, rev });
+    } else {
+      this.server.to(`map-${mapId}`).emit('mapListOps', { mapId, path, ops, opId, rev });
+    }
   }
 
   // Broadcast a patch to all clients in a battle map room

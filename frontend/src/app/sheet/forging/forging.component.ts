@@ -204,9 +204,16 @@ export class ForgingComponent implements OnInit {
   openTraitPicker(): void { this.showTraitPicker = true; this.traitFilter = ''; this.cdr.markForCheck(); }
   closeTraitPicker(): void { this.showTraitPicker = false; this.cdr.markForCheck(); }
 
+  /** The character's own Merkmale (Wissen → Merkmale), offered next to the library ones. */
+  get customForgeTraits(): ForgeTrait[] { return this.sheet?.customForgeTraits ?? []; }
+
+  isCustomTrait(trait: ForgeTrait): boolean {
+    return this.customForgeTraits.some(t => t.id === trait.id);
+  }
+
   get filteredForgeTraits(): ForgeTrait[] {
     const q = this.traitFilter.toLowerCase();
-    const filtered = this.allForgeTraits.filter(t => {
+    const filtered = [...this.allForgeTraits, ...this.customForgeTraits].filter(t => {
       if (q && !t.name.toLowerCase().includes(q)) return false;
       return this.traitFitsType(t);
     });

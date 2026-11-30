@@ -1140,8 +1140,9 @@ export class WorldComponent implements OnInit, OnDestroy {
     if (world) {
       // Auto-include dependencies
       const withDependencies = this.resolveLibraryDependencies(libraryIds);
-      world.linkedLibraries = withDependencies;
-      this.store.save();
+      // Only this key — the full-world save from this tab's copy rewrote everything else too
+      // (battle tracker, clock, events) with whatever this tab had last seen.
+      this.store.applyPatch({ path: 'linkedLibraries', value: withDependencies });
       console.log('[WORLD] Updated linked libraries (with dependencies):', withDependencies);
     }
     // Don't close the modal - changes are applied instantly

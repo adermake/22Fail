@@ -1,4 +1,6 @@
-import { Injectable } from '@angular/core';
+import { Injectable, inject } from '@angular/core';
+import { NotificationService } from './notification.service';
+import { RevStamp, STALE_WRITE_MESSAGE, isStructuralPatch, newerRev, topKey } from './write-guard';
 import { BehaviorSubject } from 'rxjs';
 import { WorldApiService } from './world-api.service';
 import { WorldSocketService } from './world-socket.service';
@@ -37,6 +39,9 @@ export class WorldStoreService {
       const world = this.worldSubject.value;
       if (!world) return;
 
+      // Seen, ours or not: later whole-list writes are based on it.
+      this.worldRev = newerRev(this.worldRev, (patch as { rev?: RevStamp }).rev);
+
       // Skip if this is an echo of our own patch
       if (this.consumePendingEcho(patch.path)) {
         console.log('[WORLD STORE] Skipping echo of own patch:', patch.path);
@@ -46,7 +51,38 @@ export class WorldStoreService {
       this.applyJsonPatch(world, patch);
       this.worldSubject.next({ ...world });
     });
+
+    // Patches broadcast while the socket was down never arrive. Without a reload this tab kept
+    // its old battle tracker and wrote it back with the next whole-array patch (Nächster Zug, …).
+    this.socket.reconnected$.subscribe(async () => {
+      if (!this.worldName || !this.worldSubject.value) return;
+      const name = this.worldName;
+      const fresh = await this.api.loadWorld(name);
+      if (!fresh || this.worldName !== name) return;
+      this.pendingEchoes.clear();
+      this.worldRev = newerRev(null, (fresh as { __rev?: RevStamp }).__rev);
+      this.worldSubject.next(fresh);
+      this.socket.log('worldResynced', { world: name });
+    });
+
+    // A whole-list write of ours was refused as stale: take the server's value for that key.
+    this.socket.rejected$.subscribe((r) => {
+      const world = this.worldSubject.value;
+      if (r.doc !== 'world' || r.world !== this.worldName || !world) return;
+      this.worldRev = newerRev(this.worldRev, r.rev);
+      for (const key of [...this.pendingEchoes.keys()]) {
+        if (topKey(key) === r.path) this.pendingEchoes.delete(key);
+      }
+      (world as unknown as Record<string, unknown>)[r.path] = r.value;
+      this.worldSubject.next({ ...world });
+      this.notifications.warning(STALE_WRITE_MESSAGE, 6000);
+      this.socket.log('writeRejected', { doc: 'world', path: r.path });
+    });
   }
+
+  /** Newest world revision seen — sent with whole-list writes (stale-write guard). */
+  private worldRev: RevStamp | null = null;
+  private notifications = inject(NotificationService);
 
   async save(): Promise<void> {
     const world = this.worldSubject.value;
@@ -62,7 +98,9 @@ export class WorldStoreService {
 
     // Debug logs removed to prevent memory issues with large data
     try {
-      await this.api.saveWorld(this.worldName, world);
+      const res = await this.api.saveWorld(this.worldName, world);
+      // Our copy is now the stored state; the save counts as a write of everything.
+      this.worldRev = newerRev(this.worldRev, res?.rev);
       console.log('[WORLD STORE] World saved successfully');
     } catch (err) {
       console.error('[WORLD STORE] Failed to save world:', err);
@@ -73,7 +111,7 @@ export class WorldStoreService {
     this.worldName = name;
     console.log('[WORLD STORE] Loading world:', name);
     let world: any = await this.api.loadWorld(name);
-    console.log('[WORLD STORE] Loaded world from API:', world);
+    this.worldRev = newerRev(null, world?.__rev);
 
     if (!world) {
       console.log('[WORLD STORE] No world found, creating new');
@@ -215,7 +253,10 @@ export class WorldStoreService {
     pending.push(Date.now() + WorldStoreService.ECHO_TIMEOUT_MS);
     this.pendingEchoes.set(patch.path, pending);
 
-    this.socket.sendPatch(this.worldName, patch);
+    // A replaced list/object carries the revision it was built on (stale-write guard).
+    this.socket.sendPatch(
+      this.worldName, patch, isStructuralPatch(patch) ? this.worldRev ?? undefined : undefined,
+    );
   }
 
   /** True (and one pending entry used up) if this incoming patch is the echo of our own send. */

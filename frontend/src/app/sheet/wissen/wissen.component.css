@@ -632,3 +632,42 @@
 .wissen-tab-ico { width: 14px; height: 14px; vertical-align: -2px; }
 .soul-thumb { width: 34px; height: 34px; object-fit: cover; border-radius: 7px; flex-shrink: 0; }
 .soul-thumb-icon { padding: 6px; background: rgba(167,139,250,0.14); }
+
+/* ── Eigene Schmiedemerkmale ─────────────────────────────────────────────── */
+.custom-traits-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 0.75rem 1rem 0.25rem;
+}
+.custom-traits-title {
+  font-size: 0.78rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em;
+  color: var(--text-muted, #9ca3af);
+}
+.custom-trait-new {
+  padding: 0.35rem 0.8rem; border-radius: 6px; cursor: pointer; font-weight: 600; font-size: 0.85rem;
+  background: var(--accent, #8b5cf6); color: #fff; border: 1px solid var(--accent, #8b5cf6);
+}
+.custom-trait-new:hover { filter: brightness(1.1); }
+.custom-traits-empty { padding: 0.25rem 1rem 0.5rem; font-size: 0.85rem; color: var(--text-muted, #9ca3af); }
+.custom-trait-card { border-color: var(--accent, #8b5cf6); }
+.badge-custom {
+  background: color-mix(in srgb, var(--accent, #8b5cf6) 20%, transparent);
+  color: var(--accent, #8b5cf6); border: 1px solid var(--accent, #8b5cf6);
+}
+.custom-trait-actions { display: flex; gap: 0.4rem; margin-top: 0.5rem; }
+.custom-trait-actions button {
+  flex: 1; padding: 0.3rem 0.5rem; border-radius: 5px; cursor: pointer; font-size: 0.8rem;
+  background: transparent; color: var(--text, #e5e7eb); border: 1px solid var(--border, #4a5568);
+}
+.custom-trait-actions button:hover { border-color: var(--accent, #8b5cf6); }
+.custom-trait-actions button.danger:hover { border-color: #f87171; color: #f87171; }
+
+.trait-editor-backdrop {
+  position: fixed; inset: 0; z-index: 2000; display: flex; align-items: center; justify-content: center;
+  background: rgba(0, 0, 0, 0.6);
+}
+.trait-editor-dialog {
+  width: min(960px, 94vw); max-height: 90vh; overflow-y: auto; padding: 1rem 1.25rem;
+  background: var(--card, #2d3748); border: 1px solid var(--border, #4a5568); border-radius: 10px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
+}
+.trait-editor-title { font-size: 1.05rem; font-weight: 700; margin-bottom: 0.75rem; color: var(--text, #e5e7eb); }

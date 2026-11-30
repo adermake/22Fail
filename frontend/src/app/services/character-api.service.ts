@@ -1,6 +1,7 @@
 import { HttpClient } from '@angular/common/http';
-import { Injectable } from '@angular/core';
+import { Injectable, inject } from '@angular/core';
 import { firstValueFrom } from 'rxjs';
+import { CharacterSocketService } from './character-socket.service';
 
 export interface CharacterSummary {
   id: string;
@@ -28,11 +29,19 @@ export interface TrashEntry {
 
 @Injectable({ providedIn: 'root' })
 export class CharacterApiService {
+  private socket = inject(CharacterSocketService);
+
   constructor(private http: HttpClient) {}
 
+  /**
+   * Every sheet load goes through here, so the socket service learns the revision and the
+   * Leben/Mana/Ausdauer values this copy reflects (stale-write guard, field-level `statuses`).
+   */
   async loadCharacter(id: string): Promise<any> {
     const observable = this.http.get(`/api/characters/${id}`);
-    return await firstValueFrom(observable);
+    const sheet = await firstValueFrom(observable);
+    if (sheet) this.socket.noteLoaded(id, sheet);
+    return sheet;
   }
 
   async getAllCharacterIds(): Promise<string[]> {
@@ -70,7 +79,10 @@ export class CharacterApiService {
 
   async saveCharacter(id: string, sheet: any): Promise<any> {
     const observable = this.http.post(`/api/characters/${id}`, sheet);
-    return await firstValueFrom(observable);
+    const res: any = await firstValueFrom(observable);
+    // Our copy is now the stored state.
+    if (res?.rev) this.socket.noteLoaded(id, { ...sheet, __rev: res.rev });
+    return res;
   }
 
   async patchCharacter(id: string, patch: any): Promise<any> {

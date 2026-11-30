@@ -25,6 +25,17 @@ export class ForgeTraitEditorComponent implements OnInit {
   setTier(tier: KnowledgeTier): void { setKnowledgeTier(this.edit, tier); }
 
   @Input() trait: ForgeTrait = createEmptyForgeTrait();
+  /**
+   * A character's own Merkmal (Wissen → Merkmale), stored on the sheet. No Wissensstufe — it is
+   * known to exactly that character.
+   */
+  @Input() personal = false;
+  /**
+   * Whether the FailScript "Wirkung" may be edited. Off for players' own Merkmale: a script runs
+   * as real stat changes while the item is worn, which is the GM's call. Their text effect is
+   * applied at the table like any script-less Merkmal.
+   */
+  @Input() allowScript = true;
   @Output() save = new EventEmitter<ForgeTrait>();
   @Output() cancel = new EventEmitter<void>();
 

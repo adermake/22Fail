@@ -233,6 +233,31 @@ Ersetzt die alte "Bibliothek" der World-View. Drei Spalten: **Porträts ⟂ Vorb
 - Socket.IO vergisst Räume beim Verbindungsabbruch. `CharacterSocketService` und `WorldSocketService` merken sich beigetretene Räume und treten bei jedem `connect` erneut bei; `CharacterSocketService.reconnected$` → Character-Store und Lobby laden Blätter neu (verpasste Patches).
 - Lobby lädt Charaktere nur bei `characterIds`/`partyIds`-Patches per REST neu (nicht mehr bei jedem Welt-Patch — das überschrieb neuere Socket-Patches).
 - `PATCH /api/characters/:id` broadcastet jetzt in den Character-Raum.
+- `LobbySocketService` merkt sich Lobby- und Kartenraum und tritt bei jedem `connect` erneut bei; `reconnected$` → `LobbyStoreService.resyncCurrentMap()` (Karte + Index neu laden, unbestätigte eigene Änderungen darüber legen, gepufferte fremde anwenden). Vorher fehlte das: nach jedem Reconnect sendete ein Client weiter, empfing aber nichts mehr und schrieb seine eingefrorene Kopie zurück (Session 2026-11-29: Tokens springen, NSC-Leben auf 169, Neuladen half nicht).
+- `WorldSocketService.reconnected$` → `WorldStoreService` lädt die Welt neu; `WorldLobbyBridgeService` lädt seine Karte neu.
+- Echo-Erkennung Lobby: jede eigene Änderung trägt eine `opId`, der Server gibt sie im Broadcast zurück (`battleMapPatched`/`mapTokenOps`). Der alte Hash (Pfad + Länge + IDs) war für jede Token-Bewegung gleich und verschluckte fremde Züge.
+
+### Listen-Ops statt ganzer Arrays (`utils/token-ops.util.ts` ↔ `backend/src/token-ops.ts`)
+- Alle Kartenlisten (`tokens`, `strokes`, `drawBitmaps`, `fogStrokes`, `textureStrokes`, `textureTiles`, `images`, `layers`, `walls`) gehen als Ops (`{id, set?, unset?, create?, remove?}`) über den Socket, nur geänderte Elemente/Felder (`diffList`). `textureTiles`/`walls` haben keine id → Schlüssel aus Koordinaten (`listKeyFor`). Beide `applyListOps` müssen gleich bleiben; ein Update für ein gelöschtes Element erweckt es nicht wieder (nur `create`).
+- `LobbyStoreService.commitList(path, next, undo?)`; Tokens über `tokenOps`/`mapTokenOps`, alles andere `listOps`/`mapListOps`. Ganze Listen schreibt nur noch der Server (`sendPlayers`).
+- Undo (Zeichnen, Texturen) speichert die **inversen Ops der eigenen Änderung**, keinen Schnappschuss. Der alte Schnappschuss-Undo schrieb die ganze Strichliste zurück und löschte dabei alles, was andere seitdem gezeichnet hatten („Zeichnung nach einer Sekunde weg“); der Radierer ebenso.
+- Leben/Mana/Ausdauer: `CharacterSocketService.sendPatch` zerlegt jedes ganze `statuses`-Array in `statuses.<i>.<feld>`-Patches gegen die zuletzt bestätigte Kopie (`noteLoaded` aus `CharacterApiService`). Gilt für alle Absender (Bogen, Lobby, Weltansicht, Rundenunterhalt).
+
+### Schreibschutz gegen veraltete Kopien (`backend/src/write-guard.service.ts`, `services/write-guard.ts`)
+- Jedes Dokument (Karte, Welt, Charakter) hat eine Revision (nur im Speicher, `epoch` pro Serverstart). Laden liefert `__rev`, jeder Broadcast `rev`, Charakter-Schreiben ein Ack mit `rev`.
+- Ein Schreibvorgang, der eine Liste/ein Objekt **ersetzt**, schickt `baseRev`. Hat ein **anderer** Socket denselben Top-Level-Schlüssel seitdem geschrieben (Vollspeicherung = alles), lehnt der Server ab: `writeRejected` mit aktuellem Serverwert → Client übernimmt ihn, Hinweis „Änderung nicht übernommen …“, Journal `writeRejected`. Feldwerte, Appends und Ops werden nie abgelehnt.
+- Ohne `baseRev` oder aus anderer Epoche: durchgelassen, im Journal `unguarded:true`.
+- REST-Vollspeicherungen antworten mit `rev`, der Speichernde übernimmt sie (sonst lehnte der Server seinen nächsten Schreibvorgang ab).
+
+### Verbindung weg = Eingaben gesperrt (`shared/connection-overlay/`)
+- Ist eine Live-Verbindung (Karte/Welt/Bögen, `state`-Signal der Socket-Services) nach 400 ms noch weg, sperrt ein Overlay Maus und Tastenkürzel, bis sie wieder steht; danach laden die Stores neu. Offline Gepuffertes, das trotzdem rausgeht, fängt der Schreibschutz ab.
+
+### Ereignis-Journal (`backend/src/journal.service.ts`, `diagnostics.gateway.ts`, `patch-summary.ts`)
+- `data/_journal/YYYY-MM-DD.jsonl`, eine Zeile pro Ereignis mit Zeit + Nutzer + Client (`lobby|world|character|map-editor`): `connect`/`disconnect` (mit Grund, z. B. `ping timeout`), `join`, `mapPatch`/`tokenOps`/`characterPatch`/`worldPatch` mit Vorher→Nachher-Zeilen (`tokens[Zoitan 1].currentHealth: 52 → 169`), `dice` (mit Empfängerzahl), `*FullSave` (REST-Gesamtspeicherungen), `client` (vom Browser gemeldet: Reconnect, Resync, Würfelverlauf nachgeladen).
+- Warnsignale: `inRoom:false` = Client schreibt, ohne im Raum zu sein; `suspect:true` = ein Schreibvorgang ändert ≥2 Elemente eines Arrays (veraltete Kopie?), ab 3 auch in `pm2 logs`.
+- Lesen: `node tools/journal.mjs --stats | --suspect | --blind | --user X | --grep Name | --from 19:00 --to 23:00` (UTC). Aufbewahrung 60 Tage (`JOURNAL_RETENTION_DAYS`), abschaltbar mit `JOURNAL=off`.
+- Würfelverlauf liegt jetzt auch auf dem Server (`worlds/<w>/dice-history.json`, letzte 200); `WorldSocketService` holt ihn nach jedem Beitritt/Reconnect (`diceHistory$`), Lobby mischt ihn per id ein (respektiert „Verlauf leeren“).
+- Kein Client-Autosave der Lobby-Karte mehr (`POST /api/maps/save` lud bei jeder Änderung die ganze Karte hoch, 15 MB × alle Clients). Stattdessen Server-Snapshots: `maps/<id>/snapshots/*.json`, alle 10 min, die letzten 12.
 
 ### Weltuhr (synchronisiert)
 - Persistente Felder: `WorldData.worldClock` (`year/day/hour/minute`) und `WorldData.encounterTimer` (`enabled/intervalHours/nextTriggerAtHour`)
@@ -437,6 +462,7 @@ Ersetzt die alte "Bibliothek" der World-View. Drei Spalten: **Porträts ⟂ Vorb
   - `MaterialStats`: haltbarkeit, haltbarkeitSkalierung, effektivitaet, effektivitaetSkalierung, weight, ruestungsmalus?, extraEffect?, reqBase?, reqScaling?
   - `ForgeTrait`: id, name, description, effect, schmiedepunktKosten, maxLevel, scalable, isPublic, libraryOrigin — **kein discount** (discount ist session-level UI)
 - **Waffengröße**: LIGHT×0.8 / MEDIUM×1.0 / HEAVY×1.2 — multipliziert finalHaltbarkeit, finalEffektivitaet, finalWeight
+- **Eigene Merkmale** (`sheet.customForgeTraits`): Spieler legen sie im Wissen-Tab → Merkmale an („+ Eigenes Merkmal“, `ForgeTraitEditorComponent` mit `personal` = ohne Wissensstufe, `allowScript` nur für den GM). Die Schmiede bietet sie neben den Bibliotheks-Merkmalen an (Chip „Eigen“); ein geschmiedeter Gegenstand bettet eine Kopie ein, Löschen ändert ihn nicht.
 - **Rabatt**: Session-Feld `traitDiscount` (0-100%) in forging.component.ts — nicht in ForgeTrait-Daten gespeichert. Effektivkosten = `max(1, round(baseCost * (1 - discount/100)))`
 - **Stapelbare Materialien**: `stackable: true` erlaubt dasselbe Material mehrfach in einem Slot; `stackLevels[]` enthält Beschreibung pro Stapelstufe (Index 0 = Stufe 1)
 - **Rarität-Farbcodierung**: COMMON = Standard, RARE = Blauer Glow, LEGENDARY = Goldener Glow (in wissen + forging + material-editor)

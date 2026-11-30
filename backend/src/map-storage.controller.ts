@@ -5,9 +5,11 @@ import {
   Delete,
   Param,
   Body,
-  Logger,
+  Headers,
 } from '@nestjs/common';
 import { MapStorageService } from './map-storage.service';
+import { JournalService } from './journal.service';
+import { approxSize } from './patch-summary';
 
 /**
  * Map Storage Controller
@@ -16,18 +18,26 @@ import { MapStorageService } from './map-storage.service';
  */
 @Controller('api/maps')
 export class MapStorageController {
-  private readonly logger = new Logger(MapStorageController.name);
 
-  constructor(private readonly mapStorage: MapStorageService) {}
+  constructor(
+    private readonly mapStorage: MapStorageService,
+    private readonly journal: JournalService,
+  ) {}
 
   /**
    * Save a map to disk
    * POST /api/maps/save
    * Body: { worldName: string, mapName: string, mapData: any }
+   *
+   * The lobby no longer autosaves through this (every client uploaded the whole map after each
+   * change); the server snapshots maps itself, see DataService.snapshotMapIfDue. Kept for the
+   * manual save and for tabs still running an older bundle — journaled so those show up.
    */
   @Post('save')
   async saveMap(
     @Body() body: { worldName: string; mapName: string; mapData: any },
+    @Headers('x-user-id') userId?: string,
+    @Headers('x-user-code') userCode?: string,
   ) {
     const { worldName, mapName, mapData } = body;
 
@@ -36,10 +46,13 @@ export class MapStorageController {
     }
 
     const success = await this.mapStorage.saveMap(worldName, mapName, mapData);
-
-    if (success) {
-      this.logger.log(`Map saved via API: ${worldName}/${mapName}`);
-    }
+    this.journal.log('mapStorageSave', {
+      ...this.journal.whoRest(userId, userCode),
+      world: worldName,
+      mapName,
+      bytes: approxSize(mapData),
+      success,
+    });
 
     return { success };
   }

@@ -1,4 +1,6 @@
-import { Injectable } from '@angular/core';
+import { Injectable, signal } from '@angular/core';
+import type { SocketState } from './lobby-socket.service';
+import { RevStamp, WriteRejection } from './write-guard';
 import { Subject } from 'rxjs';
 import { io, Socket } from 'socket.io-client';
 import { identityAuth } from './identity';
@@ -20,6 +22,9 @@ export interface DiceRollEvent {
   isSecret: boolean; // If true, only GM sees the result
   /** Vorteil/Nachteil label ("Vorteil+", …); absent on a plain roll. */
   rollMode?: string;
+  /** With Vorteil/Nachteil: the total of every set thrown, and which one counted. */
+  rollModeTotals?: number[];
+  rollModeChosen?: number;
   // Action macro details (optional)
   actionName?: string;
   actionIcon?: string;
@@ -40,7 +45,15 @@ export class WorldSocketService {
   private libraryChangedSubject = new Subject<{ libraryId: string }>();
   private connectionReadySubject = new Subject<void>();
   private diceRollSubject = new Subject<DiceRollEvent>();
+  private reconnectedSubject = new Subject<void>();
+  private diceHistorySubject = new Subject<DiceRollEvent[]>();
+  private rejectedSubject = new Subject<WriteRejection>();
   private isConnected = false;
+  private hasConnectedOnce = false;
+  /** For the "Verbindung unterbrochen" overlay, which blocks input while this is 'down'. */
+  readonly state = signal<SocketState>('idle');
+  /** The server refused one of our whole-list writes as built on an outdated copy. */
+  rejected$ = this.rejectedSubject.asObservable();
 
   /** Rolling buffer of the last 100 received dice roll events (survives tab open/close) */
   private _rollBuffer: DiceRollEvent[] = [];
@@ -51,6 +64,14 @@ export class WorldSocketService {
   libraryChanged$ = this.libraryChangedSubject.asObservable();
   connectionReady$ = this.connectionReadySubject.asObservable();
   diceRoll$ = this.diceRollSubject.asObservable();
+  /** A RE-connect: world patches broadcast meanwhile were missed — reload. */
+  reconnected$ = this.reconnectedSubject.asObservable();
+  /**
+   * The server's recent rolls, fetched after joining and after every reconnect. Rolls used to
+   * exist only as a live broadcast: whoever was reconnecting at that moment never saw them.
+   * Already merged into `rollBuffer`; emits the full merged list.
+   */
+  diceHistory$ = this.diceHistorySubject.asObservable();
 
   connect() {
     if (this.socket) {
@@ -64,32 +85,43 @@ export class WorldSocketService {
     console.log('[WORLD SOCKET] Connecting to:', window.location.origin);
     this.socket = io(window.location.origin, {
       path: '/socket.io',
-      auth: identityAuth(),
+      auth: { ...(identityAuth() ?? {}), client: 'world', page: window.location.pathname },
       transports: ['websocket'],
     });
 
     this.socket.on('connect', () => {
       console.log('[WORLD SOCKET] Connected! Socket ID:', this.socket?.id);
       this.isConnected = true;
+      this.state.set('connected');
       // Rooms are lost on disconnect — re-join, or this tab stops hearing world patches.
       for (const name of this.joinedWorlds) this.socket?.emit('joinWorld', name);
+      if (this.hasConnectedOnce) {
+        this.log('reconnected', { worlds: [...this.joinedWorlds] });
+        this.reconnectedSubject.next();
+        for (const name of this.joinedWorlds) void this.syncDiceHistory(name);
+      }
+      this.hasConnectedOnce = true;
       this.connectionReadySubject.next();
     });
 
     this.socket.on('disconnect', (reason) => {
       console.log('[WORLD SOCKET] Disconnected. Reason:', reason);
       this.isConnected = false;
-      if (reason === 'io server disconnect' || reason === 'io client disconnect') {
-        console.warn('[WORLD SOCKET] Socket disconnected! This may be due to large message size.');
-      }
+      if (reason !== 'io client disconnect') this.state.set('down');
+      // The one case Socket.IO does not retry by itself.
+      if (reason === 'io server disconnect') this.socket?.connect();
+    });
+
+    this.socket.on('writeRejected', (event: WriteRejection) => {
+      console.warn('[WORLD SOCKET] Write refused as stale:', event.path);
+      this.rejectedSubject.next(event);
     });
 
     this.socket.on('connect_error', (error) => {
       console.error('[WORLD SOCKET] Connection error:', error);
     });
 
-    this.socket.on('worldPatched', (patch: JsonPatch) => {
-      console.log('[WORLD SOCKET] Received worldPatched:', patch);
+    this.socket.on('worldPatched', (patch: JsonPatch & { rev?: RevStamp }) => {
       this.patchSubject.next(patch);
     });
 
@@ -119,13 +151,42 @@ export class WorldSocketService {
     console.log('[WORLD SOCKET] Joining world:', worldName);
     this.joinedWorlds.add(worldName);
     this.socket?.emit('joinWorld', worldName);
+    // Every join, not just the first: a view opened later in the same tab wants the history too.
+    void this.syncDiceHistory(worldName);
+  }
+
+  /** Merge the server's recent rolls into the buffer (by id) and announce the result. */
+  private async syncDiceHistory(worldName: string): Promise<void> {
+    const res = await this.ask<{ ok: boolean; rolls: DiceRollEvent[] }>(
+      'diceHistory', { worldName }, { ok: false, rolls: [] },
+    );
+    if (!res.ok) return;
+    const known = new Set(this._rollBuffer.map(r => r.id));
+    const missed = res.rolls.filter(r => r && !known.has(r.id));
+    if (missed.length) {
+      this._rollBuffer = [...missed, ...this._rollBuffer]
+        .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+        .slice(0, 100);
+      this.log('diceHistoryMerged', { worldName, missed: missed.length });
+    }
+    this.diceHistorySubject.next(res.rolls);
+  }
+
+  /** Report a client-side sync event to the server's event journal. */
+  log(event: string, data: Record<string, unknown> = {}): void {
+    if (!this.socket?.connected) return;
+    this.socket.emit('clientLog', { event, ...data });
   }
 
   private joinedWorlds = new Set<string>();
 
-  sendPatch(worldName: string, patch: JsonPatch) {
-    // Don't log full patches - they can be huge with base64 data
-    this.socket?.emit('patchWorld', { worldName, patch });
+  /**
+   * `baseRev`: the revision the sender's copy reflects; the server refuses a replaced list/object
+   * built on an outdated copy (WriteGuardService). Writes made while disconnected are buffered by
+   * Socket.IO and sent on reconnect — the guard is what stops a stale one from landing.
+   */
+  sendPatch(worldName: string, patch: JsonPatch, baseRev?: RevStamp) {
+    this.socket?.emit('patchWorld', { worldName, patch, baseRev });
   }
 
   // ── Shared party stash ──────────────────────────────────────────────────

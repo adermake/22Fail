@@ -43,7 +43,7 @@ export class MapEditorSocketService {
     this.socket = io(window.location.origin, {
       path: '/socket.io',
       // The server reads GM status from this to decide which room the client joins.
-      auth: identityAuth(),
+      auth: { ...(identityAuth() ?? {}), client: 'map-editor', page: window.location.pathname },
       transports: ['polling', 'websocket'],
       reconnection: true,
       reconnectionAttempts: 10,

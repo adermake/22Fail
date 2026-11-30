@@ -4,7 +4,22 @@ import * as path from 'path';
 import {
   LOBBY_INDEX_KEYS, LobbyIndexOp, applyStructuralOp, generateLobbyId, sendCharacterToMap,
 } from './lobby-index';
+import { ChangeSummary, summarizeChange, summarizePatch } from './patch-summary';
+import { MAP_LIST_PATHS, TokenOp, applyListOps, listKeyFor } from './token-ops';
 type JsonObject = Record<string, any>;
+
+/**
+ * Out-parameter for the patch methods: they fill in what the write changed (before → after), so
+ * the gateway can journal it next to the sender. Computed against the stored document, which is
+ * the only place the "before" exists.
+ */
+export interface PatchAudit {
+  summary?: ChangeSummary & { path?: string };
+}
+
+/** Rotating server-side copies of each lobby map, replacing the client's full-map autosave. */
+const MAP_SNAPSHOT_INTERVAL_MS = 10 * 60 * 1000;
+const MAP_SNAPSHOTS_KEPT = 12;
 
 /** One soft-deleted character or world, as listed in data/trash/index.json. */
 export interface TrashEntry {
@@ -527,10 +542,13 @@ export class DataService {
     }
   }
 
-  applyPatchToCharacter(id: string, patch: JsonPatch): string | null {
-    const logPatch = this.truncateImageData(patch);
-    console.log('APPLY PATCH CHARACTER CALLED for:', id, 'Patch:', logPatch);
-
+  applyPatchToCharacter(
+    id: string,
+    patch: JsonPatch,
+    audit?: PatchAudit,
+  ): string | null {
+    // No console dump of the patch: it printed whole inventories as multi-line objects on every
+    // change and buried the log. The journal records a before → after summary instead.
     const filePath = this.getCharacterFilePath(id);
     if (!fs.existsSync(filePath)) {
       return null; // character does not exist
@@ -544,6 +562,7 @@ export class DataService {
       throw new Error(`Invalid JSON for character ${id}`);
     }
 
+    if (audit) audit.summary = summarizePatch(sheet, patch);
     this.applyJsonPatch(sheet, patch);
 
     const updatedJson = JSON.stringify(sheet, null, 2);
@@ -816,35 +835,11 @@ export class DataService {
     return true;
   }
 
-  private truncateImageData(obj: any): any {
-    if (
-      typeof obj === 'string' &&
-      obj.startsWith('data:image') &&
-      obj.length > 100
-    ) {
-      return obj.substring(0, 50) + '...[TRUNCATED ' + obj.length + ' chars]';
-    }
-    if (Array.isArray(obj)) {
-      return obj.map((item) => this.truncateImageData(item));
-    }
-    if (obj && typeof obj === 'object') {
-      const result: any = {};
-      for (const key in obj) {
-        result[key] = this.truncateImageData(obj[key]);
-      }
-      return result;
-    }
-    return obj;
-  }
-
-  applyPatchToWorld(name: string, patch: JsonPatch): string | null {
-    console.log('APPLY PATCH WORLD CALLED for:', name);
-    console.log('Available worlds:', this.getAllWorldNames());
-
-    // Truncate all image data in logs to keep console readable
-    const logPatch = this.truncateImageData(patch);
-    console.log('Patch:', logPatch);
-
+  applyPatchToWorld(
+    name: string,
+    patch: JsonPatch,
+    audit?: PatchAudit,
+  ): string | null {
     let worldJson = this.getWorld(name);
 
     if (!worldJson) {
@@ -858,6 +853,7 @@ export class DataService {
     }
 
     const world = JSON.parse(worldJson!);
+    if (audit) audit.summary = summarizePatch(world, patch);
     this.applyJsonPatch(world, patch);
 
     const updatedJson = JSON.stringify(world, null, 2);
@@ -1237,9 +1233,10 @@ export class DataService {
       this.ensureDirectory(mapDir);
 
       const mapFilePath = this.getWorldMapFilePath(worldName, mapId);
+      this.snapshotMapIfDue(worldName, mapId, mapFilePath);
       fs.writeFileSync(mapFilePath, JSON.stringify(mapData, null, 2), 'utf-8');
-
-      console.log('SAVED MAP:', mapId, 'for world:', worldName);
+      // No "SAVED MAP" line: it fired on every token move (17k lines per session). The journal
+      // records each patch with its sender instead.
       return mapData;
     } catch (error) {
       console.error(`Error saving map ${mapId} for world ${worldName}:`, error);
@@ -1247,23 +1244,89 @@ export class DataService {
     }
   }
 
+  /**
+   * Last snapshot time per map. A copy of the file as it was is kept every
+   * MAP_SNAPSHOT_INTERVAL_MS, the newest MAP_SNAPSHOTS_KEPT of them in `maps/<id>/snapshots/`.
+   *
+   * This replaces the client autosave (`POST /api/maps/save`), which made EVERY connected client
+   * upload the whole map — 15 MB on the 2026-11-29 session map — five seconds after any change.
+   * Those uploads (1–17 s each, ~1500 per session) saturated players' connections and the
+   * server's, which is what made sockets time out and fall behind.
+   */
+  private lastMapSnapshot = new Map<string, number>();
+
+  private snapshotMapIfDue(worldName: string, mapId: string, mapFilePath: string): void {
+    const key = `${worldName}/${mapId}`;
+    const now = Date.now();
+    if (now - (this.lastMapSnapshot.get(key) ?? 0) < MAP_SNAPSHOT_INTERVAL_MS) return;
+    if (!fs.existsSync(mapFilePath)) return;
+    this.lastMapSnapshot.set(key, now);
+    try {
+      const dir = path.join(this.getWorldMapDir(worldName, mapId), 'snapshots');
+      this.ensureDirectory(dir);
+      const stamp = new Date(now).toISOString().replace(/[:.]/g, '-');
+      fs.copyFileSync(mapFilePath, path.join(dir, `${stamp}.json`));
+      const old = fs.readdirSync(dir).filter((f) => f.endsWith('.json')).sort();
+      for (const f of old.slice(0, Math.max(0, old.length - MAP_SNAPSHOTS_KEPT))) {
+        fs.rmSync(path.join(dir, f), { force: true });
+      }
+    } catch (error) {
+      console.error(`Map snapshot failed for ${key}:`, error);
+    }
+  }
+
   applyPatchToMap(
     worldName: string,
     mapId: string,
     patch: JsonPatch,
-  ): string | null {
+    audit?: PatchAudit,
+  ): boolean {
     const mapData = this.getMap(worldName, mapId);
     if (!mapData) {
       console.error(`Map ${mapId} not found for world ${worldName}`);
       // Try legacy battlemap approach as fallback
-      return this.applyPatchToBattleMap(worldName, mapId, patch);
+      return !!this.applyPatchToBattleMap(worldName, mapId, patch);
     }
 
+    if (audit) audit.summary = summarizePatch(mapData, patch);
     this.applyJsonPatch(mapData, patch);
     this.saveMap(worldName, mapId, mapData);
+    // This used to `return this.getWorld(worldName)` "for compatibility" — nobody read it, and it
+    // re-read world.json plus every library collection from disk on each token move.
+    return true;
+  }
 
-    // Return the full world JSON for compatibility
-    return this.getWorld(worldName);
+  /** Per-element changes to one list of a map (see token-ops.ts). */
+  applyListOpsToMap(
+    worldName: string,
+    mapId: string,
+    listPath: string,
+    ops: TokenOp[],
+    audit?: PatchAudit,
+  ): boolean {
+    if (!MAP_LIST_PATHS.has(listPath)) return false;
+    const mapData = this.getMap(worldName, mapId);
+    if (!mapData) {
+      console.error(`Map ${mapId} not found for world ${worldName} (${listPath} ops)`);
+      return false;
+    }
+    const before = Array.isArray(mapData[listPath]) ? mapData[listPath] : [];
+    const after = applyListOps(before, ops, listKeyFor(listPath));
+    if (audit) audit.summary = { ...summarizeChange(before, after, listPath, 2), path: listPath };
+    mapData[listPath] = after;
+    mapData.updatedAt = Date.now();
+    this.saveMap(worldName, mapId, mapData);
+    return true;
+  }
+
+  /** Current value of one top-level key of a stored map — sent back with a rejected write. */
+  mapValue(worldName: string, mapId: string, key: string): unknown {
+    return this.getMap(worldName, mapId)?.[key];
+  }
+
+  /** Path of a per-world side file (dice history and the like). */
+  worldSideFile(worldName: string, fileName: string): string {
+    return path.join(this.getWorldDir(worldName), fileName);
   }
 
   // ==================== RACE METHODS ====================

@@ -8,46 +8,36 @@ import {
   OnGatewayDisconnect,
 } from '@nestjs/websockets';
 import { Server, Socket } from 'socket.io';
-import { DataService, JsonPatch } from './data.service';
+import { OnModuleDestroy } from '@nestjs/common';
+import * as fs from 'fs';
+import { DataService, JsonPatch, PatchAudit } from './data.service';
 import { SOCKET_MAX_BUFFER_BYTES } from './socket-options';
+import { JournalService } from './journal.service';
+import { approxSize } from './patch-summary';
+import { RevStamp, WriteGuardService } from './write-guard.service';
+
+/** Dice rolls kept per world for clients that were offline when they happened. */
+const DICE_HISTORY_KEEP = 200;
+const DICE_HISTORY_FILE = 'dice-history.json';
 
 @WebSocketGateway({
   cors: { origin: '*' }, // for dev, restrict later
   maxHttpBufferSize: SOCKET_MAX_BUFFER_BYTES,
 })
-export class WorldGateway implements OnGatewayConnection, OnGatewayDisconnect {
+export class WorldGateway
+  implements OnGatewayConnection, OnGatewayDisconnect, OnModuleDestroy
+{
   @WebSocketServer() server: Server;
 
-  constructor(private readonly dataService: DataService) {}
+  constructor(
+    private readonly dataService: DataService,
+    private readonly journal: JournalService,
+    private readonly guard: WriteGuardService,
+  ) {}
 
-  handleConnection(client: Socket) {
-    console.log('Client connected to world gateway:', client.id);
-  }
-
-  handleDisconnect(client: Socket) {
-    console.log('Client disconnected from world gateway:', client.id);
-  }
-
-  private truncateImageData(obj: any): any {
-    if (
-      typeof obj === 'string' &&
-      obj.startsWith('data:image') &&
-      obj.length > 100
-    ) {
-      return obj.substring(0, 50) + '...[TRUNCATED ' + obj.length + ' chars]';
-    }
-    if (Array.isArray(obj)) {
-      return obj.map((item) => this.truncateImageData(item));
-    }
-    if (obj && typeof obj === 'object') {
-      const result: any = {};
-      for (const key in obj) {
-        result[key] = this.truncateImageData(obj[key]);
-      }
-      return result;
-    }
-    return obj;
-  }
+  // Connects/disconnects are journaled once, with reason, by DiagnosticsGateway.
+  handleConnection() {}
+  handleDisconnect() {}
 
   // Join a world "room"
   @SubscribeMessage('joinWorld')
@@ -56,36 +46,63 @@ export class WorldGateway implements OnGatewayConnection, OnGatewayDisconnect {
     @ConnectedSocket() client: Socket,
   ) {
     client.join(worldName);
-    console.log(`Client ${client.id} joined world ${worldName}`);
+    this.journal.log('join', { ...this.journal.who(client), room: `world:${worldName}` });
   }
 
   // Receive a patch from a client
   @SubscribeMessage('patchWorld')
   handlePatch(
-    @MessageBody() data: { worldName: string; patch: JsonPatch },
+    @MessageBody() data: { worldName: string; patch: JsonPatch; baseRev?: RevStamp },
     @ConnectedSocket() client: Socket,
   ) {
-    // Truncate all image data in logs to keep console readable
-    const logData = this.truncateImageData(data);
-    console.log('[WORLD GATEWAY] Received patchWorld message:', logData);
-    const { worldName, patch } = data;
+    const { worldName, patch, baseRev } = data ?? ({} as typeof data);
+    if (!worldName || !patch) return;
+    const started = Date.now();
+    const docKey = WriteGuardService.worldKey(worldName);
+    const top = WriteGuardService.topOf(patch.path);
+    const who = {
+      ...this.journal.who(client),
+      world: worldName,
+      inRoom: client.rooms.has(worldName),
+    };
 
-    // Apply patch in backend
-    const result = this.dataService.applyPatchToWorld(worldName, patch);
-    console.log(
-      '[WORLD GATEWAY] Patch applied, result:',
-      result ? 'success' : 'failed',
-    );
+    // A replaced list/object (battle tracker, events, …) built on an outdated copy is refused.
+    const structural = WriteGuardService.isStructural(patch);
+    const verdict = structural ? this.guard.check(docKey, top, baseRev, client.id) : 'ok';
+    if (verdict === 'stale') {
+      const stamp = this.guard.stamp(docKey);
+      this.journal.warn('writeRejected', { ...who, doc: 'world', path: top, baseRev, rev: stamp },
+        `${String(who.user ?? who.sid)}: stale ${top} write on world ${worldName} refused`);
+      const worldJson = this.dataService.getWorld(worldName);
+      client.emit('writeRejected', {
+        doc: 'world', world: worldName, path: top, rev: stamp,
+        value: worldJson ? JSON.parse(worldJson)[top] : undefined,
+      });
+      return;
+    }
+
+    const audit: PatchAudit = {};
+    const result = this.dataService.applyPatchToWorld(worldName, patch, audit);
+    const rev = this.guard.record(docKey, top, client.id);
+    this.journal.logWrite('worldPatch', who, audit.summary, {
+      bytes: approxSize(patch?.value),
+      ms: Date.now() - started,
+      rev: rev.rev,
+      ...(result ? {} : { failed: true }),
+      ...(structural && verdict === 'unguarded' ? { unguarded: true } : {}),
+    });
 
     // Broadcast patch to all clients in the same world room
-    this.server.to(worldName).emit('worldPatched', patch);
-    console.log('[WORLD GATEWAY] Broadcasted patch to room:', worldName);
+    this.server.to(worldName).emit('worldPatched', { ...patch, rev });
   }
 
-  // Broadcast a patch to all clients in a world (called from controller)
+  // Broadcast a patch to all clients in a world (called from controller and the desk/stash below)
   broadcastPatch(worldName: string, patch: JsonPatch) {
+    const rev = this.guard.record(
+      WriteGuardService.worldKey(worldName), WriteGuardService.topOf(patch.path), 'server',
+    );
     if (this.server) {
-      this.server.to(worldName).emit('worldPatched', patch);
+      this.server.to(worldName).emit('worldPatched', { ...patch, rev });
     }
   }
 
@@ -117,9 +134,7 @@ export class WorldGateway implements OnGatewayConnection, OnGatewayDisconnect {
       path: 'gmDesk',
       value: desk,
     });
-    this.server
-      .to(worldName)
-      .emit('worldPatched', { path: 'gmDesk', value: desk });
+    this.broadcastPatch(worldName, { path: 'gmDesk', value: desk });
   }
 
   /**
@@ -209,9 +224,7 @@ export class WorldGateway implements OnGatewayConnection, OnGatewayDisconnect {
       path: 'partyStash',
       value: stash,
     });
-    this.server
-      .to(worldName)
-      .emit('worldPatched', { path: 'partyStash', value: stash });
+    this.broadcastPatch(worldName, { path: 'partyStash', value: stash });
   }
 
   /**
@@ -338,18 +351,98 @@ export class WorldGateway implements OnGatewayConnection, OnGatewayDisconnect {
     },
     @ConnectedSocket() client: Socket,
   ) {
-    const { worldName, isSecret, characterName } = roll;
-    console.log(
-      `[DICE ROLL] ${characterName} rolled in ${worldName}, isSecret: ${isSecret}`,
-    );
+    const { worldName } = roll ?? ({} as typeof roll);
+    if (!worldName) return;
+    const room = this.server.sockets.adapter.rooms.get(worldName);
+    this.journal.log('dice', {
+      ...this.journal.who(client),
+      world: worldName,
+      inRoom: client.rooms.has(worldName),
+      /** How many sockets the broadcast reaches — a GM missing from it shows up here. */
+      receivers: room?.size ?? 0,
+      rollId: roll.id,
+      character: roll.characterName,
+      characterId: roll.characterId,
+      dice: `${roll.diceCount}d${roll.diceType}`,
+      rolls: roll.rolls,
+      result: roll.result,
+      secret: roll.isSecret,
+      clientTime: roll.timestamp,
+      bytes: approxSize(roll),
+    });
 
-    if (isSecret) {
-      // Secret roll - only send to the GM (world room with "gm-" prefix or just send to world for now)
-      // For now, broadcast with isSecret flag so clients can filter based on GM status
-      this.server.to(worldName).emit('diceRolled', roll);
-    } else {
-      // Normal roll - broadcast to everyone in the world
-      this.server.to(worldName).emit('diceRolled', roll);
+    this.rememberRoll(worldName, roll);
+
+    // Secret rolls go out too, flagged; clients filter on GM status.
+    this.server.to(worldName).emit('diceRolled', roll);
+  }
+
+  /**
+   * Recent rolls of a world, for a client that just joined or reconnected.
+   *
+   * Rolls used to exist only as a broadcast: a GM whose socket was reconnecting at that moment
+   * never got them, and no reload could bring them back.
+   */
+  @SubscribeMessage('diceHistory')
+  handleDiceHistory(
+    @MessageBody() data: { worldName: string },
+    @ConnectedSocket() client: Socket,
+  ): { ok: boolean; rolls: any[] } {
+    if (!data?.worldName) return { ok: false, rolls: [] };
+    const rolls = this.historyFor(data.worldName);
+    this.journal.log('diceHistory', { ...this.journal.who(client), world: data.worldName, count: rolls.length });
+    return { ok: true, rolls };
+  }
+
+  private diceHistories = new Map<string, any[]>();
+  private diceSaveTimers = new Map<string, NodeJS.Timeout>();
+
+  /** A restart within the 2 s save delay must not drop the newest rolls. */
+  onModuleDestroy(): void {
+    for (const [worldName, timer] of this.diceSaveTimers) {
+      clearTimeout(timer);
+      try {
+        fs.writeFileSync(
+          this.dataService.worldSideFile(worldName, DICE_HISTORY_FILE),
+          JSON.stringify(this.diceHistories.get(worldName) ?? []),
+          'utf-8',
+        );
+      } catch (e) {
+        console.error(`[DICE] final save failed for ${worldName}`, e);
+      }
     }
+    this.diceSaveTimers.clear();
+  }
+
+  private historyFor(worldName: string): any[] {
+    let list = this.diceHistories.get(worldName);
+    if (!list) {
+      list = [];
+      try {
+        const file = this.dataService.worldSideFile(worldName, DICE_HISTORY_FILE);
+        if (fs.existsSync(file)) {
+          const parsed = JSON.parse(fs.readFileSync(file, 'utf-8'));
+          if (Array.isArray(parsed)) list = parsed.slice(-DICE_HISTORY_KEEP);
+        }
+      } catch (e) {
+        console.error(`[DICE] could not read history for ${worldName}`, e);
+      }
+      this.diceHistories.set(worldName, list);
+    }
+    return list;
+  }
+
+  private rememberRoll(worldName: string, roll: unknown): void {
+    const list = this.historyFor(worldName);
+    list.push(roll);
+    if (list.length > DICE_HISTORY_KEEP) list.splice(0, list.length - DICE_HISTORY_KEEP);
+    if (this.diceSaveTimers.has(worldName)) return;
+    this.diceSaveTimers.set(worldName, setTimeout(() => {
+      this.diceSaveTimers.delete(worldName);
+      const file = this.dataService.worldSideFile(worldName, DICE_HISTORY_FILE);
+      fs.writeFile(file, JSON.stringify(list), 'utf-8', (err) => {
+        if (err) console.error(`[DICE] could not save history for ${worldName}`, err);
+      });
+    }, 2000));
   }
 }

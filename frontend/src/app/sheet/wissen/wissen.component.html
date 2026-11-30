@@ -12,7 +12,7 @@
       &#x2692; Materialien @if (!isLoading()) { ({{ knownMaterials.length }}) }
     </button>
     <button class="wissen-tab" [class.active]="activeTab === 'traits'" (click)="setTab('traits')">
-      &#x2692; Merkmale @if (!isLoading()) { ({{ knownTraits.length }}) }
+      &#x2692; Merkmale @if (!isLoading()) { ({{ knownTraits.length + customTraits.length }}) }
     </button>
     <button class="wissen-tab" [class.active]="activeTab === 'ingredients'" (click)="setTab('ingredients')">
       &#x1F33F; Wirkstoffe @if (!isLoading()) { ({{ knownIngredients.length }}) }
@@ -199,6 +199,49 @@
   <!-- Bekannte Schmiedemerkmale sub-tab -->
   @if (activeTab === 'traits') {
     <div class="materials-tab">
+      <!-- Eigene Merkmale: made by this character, usable in the Schmiede -->
+      <div class="custom-traits-head">
+        <span class="custom-traits-title">Eigene Merkmale</span>
+        <button class="custom-trait-new" (click)="newCustomTrait()">+ Eigenes Merkmal</button>
+      </div>
+      @if (customTraits.length) {
+        <div class="materials-grid custom-traits-grid">
+          @for (trait of customTraits; track trait.id) {
+            <div class="mat-card trait-card custom-trait-card">
+              <div class="mat-header">
+                <span class="mat-name">{{ trait.name }}</span>
+                <span class="mat-badge badge-custom">Eigen</span>
+              </div>
+              <div class="mat-chips">
+                <span class="chip chip-sp">&#x2692; {{ trait.schmiedepunktKosten }} SP</span>
+                @if (trait.scalable) {
+                  <span class="chip chip-scale">Stufig (max. {{ trait.maxLevel }})</span>
+                }
+                @if (trait.script) { <span class="chip chip-scale">Mit Skript</span> }
+              </div>
+              <div class="stat-rows trait-effect-row">
+                <div class="sr">
+                  <span class="sr-icon">&#x2726;</span>
+                  <span class="sr-val trait-effect-text">{{ trait.effect }}</span>
+                </div>
+              </div>
+              @if (trait.description) {
+                <p class="mat-desc">{{ trait.description }}</p>
+              }
+              <div class="custom-trait-actions">
+                <button (click)="editCustomTrait(trait)">Bearbeiten</button>
+                <button class="danger" (click)="deleteCustomTrait(trait)">Löschen</button>
+              </div>
+            </div>
+          }
+        </div>
+      } @else {
+        <p class="custom-traits-empty">Noch keine eigenen Merkmale. Sie stehen nach dem Speichern in der Schmiede zur Wahl.</p>
+      }
+      <div class="custom-traits-head">
+        <span class="custom-traits-title">Bekannte Merkmale</span>
+      </div>
+
       @if (isLoading()) {
         <div class="loading-row">
           <span class="spinner"></span>
@@ -249,6 +292,23 @@
           }
         </div>
       }
+    </div>
+  }
+
+  @if (editingTrait) {
+    <div class="trait-editor-backdrop" (click)="closeTraitEditor()">
+      <div class="trait-editor-dialog" (click)="$event.stopPropagation()">
+        <div class="trait-editor-title">
+          {{ editingTitle }}
+        </div>
+        <app-forge-trait-editor
+          [trait]="editingTrait"
+          [personal]="true"
+          [allowScript]="canScript()"
+          (save)="saveCustomTrait($event)"
+          (cancel)="closeTraitEditor()">
+        </app-forge-trait-editor>
+      </div>
     </div>
   }
 

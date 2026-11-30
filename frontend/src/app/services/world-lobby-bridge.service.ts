@@ -2,7 +2,8 @@ import { Injectable, inject, signal, computed } from '@angular/core';
 import { Subscription } from 'rxjs';
 import { LobbyApiService } from './lobby-api.service';
 import { LobbySocketService } from './lobby-socket.service';
-import { LobbyData, LobbyMap, Token } from '../model/lobby.model';
+import { LobbyData, LobbyMap, Token, generateId } from '../model/lobby.model';
+import { applyTokenOps, diffTokens } from '../utils/token-ops.util';
 import { ItemBlock } from '../model/item-block.model';
 import { Currency } from '../model/current-events.model';
 
@@ -61,6 +62,13 @@ export class WorldLobbyBridgeService {
     this.subs.push(this.socket.patches$.subscribe(patch => {
       if (!patch.mapId || patch.mapId === this.mapId()) this.applyPatch(patch.path, patch.value);
     }));
+    this.subs.push(this.socket.tokenOps$.subscribe(event => {
+      if (event.mapId !== this.mapId()) return;
+      if (event.opId && this.ownOps.delete(event.opId)) return;
+      this.writeTokens(applyTokenOps(this.tokens(), event.ops));
+    }));
+    // Missed broadcasts while offline: re-read the map, or the GM tabs edit an outdated copy.
+    this.subs.push(this.socket.reconnected$.subscribe(() => void this.reload()));
     // Der Spielleiter öffnet in der Lobby eine andere Karte — die Reiter wandern mit.
     this.subs.push(this.socket.indexChanged$.subscribe(changed => void this.follow(changed)));
     await this.follow(index);
@@ -75,7 +83,7 @@ export class WorldLobbyBridgeService {
     this.worldName = '';
   }
 
-  /** Das Inventar eines Tokens ersetzen. Geht als ganzes `tokens`-Array raus, wie in der Lobby. */
+  /** Das Inventar eines Tokens ersetzen (nur dieses Feld geht raus, siehe `updateToken`). */
   setTokenInventory(tokenId: string, inventory: ItemBlock[]): void {
     this.updateToken(tokenId, t => ({ ...t, inventory }));
   }
@@ -105,13 +113,34 @@ export class WorldLobbyBridgeService {
     this.setTokenInventory(tokenId, rest);
   }
 
+  /** Op ids of our own token changes, to skip their echo. */
+  private ownOps = new Set<string>();
+
+  /**
+   * Nur die geänderten Felder dieses einen Tokens gehen raus (token-ops.util).
+   *
+   * Früher ging das ganze `tokens`-Array aus der Kopie dieses Tabs raus — und die bekam nur
+   * `tokens`-Patches mit und lud nach einem Verbindungsabbruch nie neu. Eine Inventaränderung im
+   * GM-Schreibtisch setzte so jede Token-Position und jedes NSC-Leben auf den alten Stand zurück.
+   */
   private updateToken(tokenId: string, change: (token: Token) => Token): void {
     const map = this.map();
     if (!map) return;
     const tokens = map.tokens.map(t => (t.id === tokenId ? change(t) : t));
+    const ops = diffTokens(map.tokens, tokens);
+    if (!ops.length) return;
+    const opId = generateId();
+    this.ownOps.add(opId);
     // Optimistisch anwenden, damit der Reiter sofort stimmt; der Echo bestätigt es nur noch.
     this.writeTokens(tokens);
-    this.socket.sendPatch(this.worldName, this.mapId(), { path: 'tokens', value: tokens });
+    this.socket.sendTokenOps(this.worldName, this.mapId(), ops, opId);
+  }
+
+  private async reload(): Promise<void> {
+    const target = this.mapId();
+    if (!target || !this.worldName) return;
+    const map = await this.api.loadMap(this.worldName, target);
+    if (map && this.mapId() === target) this.map.set(map);
   }
 
   /** Der Karte folgen, die der Spielleiter offen hat (sonst der Standardkarte). */
@@ -125,8 +154,8 @@ export class WorldLobbyBridgeService {
   }
 
   /**
-   * Nur der Pfad, der diese Ansicht angeht. Ein voller Patch-Walker wäre hier eine weitere Kopie
-   * derselben Logik — und die Lobby schickt Token ohnehin immer als ganzes Array.
+   * Nur der Pfad, der diese Ansicht angeht. Token-Änderungen kommen als `tokenOps`; ganze
+   * `tokens`-Arrays schickt nur noch der Server selbst (Spieler auf eine Karte schicken).
    */
   private applyPatch(rawPath: string, value: unknown): void {
     const path = rawPath.replace(/^\//, '').replace(/\//g, '.');

@@ -14,7 +14,7 @@ import { LobbySocketService } from './lobby-socket.service';
 import { ImageService } from './image.service';
 import { TextureService } from './texture.service';
 import { MapStorageService } from './map-storage.service';
-import { DrawLayerSnapshot, getDefaultDrawLayerId } from '../lobby/draw-layer.utils';
+import { getDefaultDrawLayerId } from '../lobby/draw-layer.utils';
 import {
   LobbyData,
   LobbyMap,
@@ -37,9 +37,38 @@ import {
   createEmptyMap,
   LobbyIndexOp,
 } from '../model/lobby.model';
-import { LobbyPatchEvent } from './lobby-socket.service';
+import { LobbyListOpsEvent, LobbyPatchEvent, LobbyTokenOpsEvent } from './lobby-socket.service';
 import { JsonPatch } from '../model/json-patch.model';
 import { applyJsonPatchTo } from '../utils/json-patch.util';
+import {
+  ListOp, MapListPath, TokenOp, applyListOps, diffList, listKeyFor,
+} from '../utils/token-ops.util';
+import { NotificationService } from './notification.service';
+import {
+  RevStamp, STALE_WRITE_MESSAGE, WriteRejection, isStructuralPatch, newerRev,
+} from './write-guard';
+
+/** A remote change waiting for its map to finish loading. */
+type BufferedChange =
+  | { kind: 'patch'; event: LobbyPatchEvent }
+  | { kind: 'tokens'; event: LobbyTokenOpsEvent }
+  | { kind: 'list'; event: LobbyListOpsEvent };
+
+/** One of our own changes the server has not echoed back yet. */
+interface UnackedChange {
+  mapId: string;
+  at: number;
+  patch?: JsonPatch;
+  /** List ops and the list they apply to ('tokens' for token ops). */
+  ops?: ListOp[];
+  listPath?: string;
+}
+
+/** One undo step: inverse list ops, applied in reverse order of recording. */
+type UndoStep = { path: MapListPath; inverse: ListOp[] }[];
+
+/** An own change older than this is assumed lost or answered; it is no longer replayed. */
+const UNACKED_TTL_MS = 60_000;
 
 @Injectable({ providedIn: 'root' })
 export class LobbyStoreService {
@@ -49,6 +78,10 @@ export class LobbyStoreService {
   private textureService = inject(TextureService);
   private mapStorage = inject(MapStorageService);
   private auth = inject(AuthService);
+  private notifications = inject(NotificationService);
+
+  /** Newest revision of the open map this client has seen — sent with whole-list writes. */
+  private mapRev: RevStamp | null = null;
 
   /** Who this client draws as. Empty when nobody is signed in. */
   currentAuthor(): string { return this.auth.currentUser()?.name ?? ''; }
@@ -71,27 +104,37 @@ export class LobbyStoreService {
 
   /** Map being loaded; its patches are buffered until the load lands. */
   private loadingMapId = '';
-  private bufferedPatches: LobbyPatchEvent[] = [];
+  private bufferedPatches: BufferedChange[] = [];
   /** Bumped per switch, so a slow load cannot overwrite a newer one. */
   private mapLoadSeq = 0;
 
-  // Undo history for draw content (strokes + bitmaps)
-  private drawUndoHistory: DrawLayerSnapshot[] = [];
-  // Undo history for texture tiles (NEW)
-  private textureTileUndoHistory: TextureTile[][] = [];
+  /*
+   * Undo history: each step holds the INVERSE ops of this client's own changes, not a snapshot.
+   *
+   * It used to store a copy of the whole stroke/bitmap list and write it back on Strg+Z — which
+   * also deleted every line anyone else had drawn since ("my drawing vanished after a second").
+   * Inverse ops touch only the elements this client changed.
+   */
+  private drawUndoHistory: UndoStep[] = [];
+  private textureTileUndoHistory: UndoStep[] = [];
   private readonly MAX_UNDO = 50;
 
-  // Store hashes of recently sent patches for echo detection (with timestamp)
-  private pendingPatchHashes = new Set<string>();
+  /**
+   * Own changes by op id, until the server echoes them back.
+   *
+   * Echoes used to be recognised by a hash of path + array length + sorted ids. A token move
+   * changes none of those, so after our own move the next `tokens` patch from ANYONE within
+   * 10 s counted as "our echo" and was dropped. This client then silently lacked that move and
+   * its next move wrote the old position back. The server now returns the sender's op id.
+   *
+   * Kept until echoed so a resync can replay them on top of the freshly loaded map.
+   */
+  private unacked = new Map<string, UnackedChange>();
 
   // Debounced image update system to prevent WebSocket disconnection
   private pendingImageUpdates = new Map<string, Partial<Omit<MapImage, 'id' | 'imageId'>>>();
   private imageUpdateTimeout: any = null;
   private readonly IMAGE_UPDATE_DEBOUNCE_MS = 100; // Debounce image transforms during drag
-
-  // Auto-save to filesystem
-  private autoSaveTimeout: any = null;
-  private readonly AUTO_SAVE_DELAY = 5000; // 5 seconds after last change
 
   // ============================================
   // Getters
@@ -150,22 +193,30 @@ export class LobbyStoreService {
     return layer?.locked ?? false;
   }
 
+  /** Open a new undo step; the following `commitList(…, 'draw')` calls record into it. */
   private captureDrawSnapshot(): void {
-    this.drawUndoHistory.push({
-      strokes: [...this.strokes],
-      // Shallow is enough: bitmaps are always replaced, never edited in place. The old deep clone
-      // re-serialised every base64 PNG on the map for each line drawn.
-      drawBitmaps: [...this.drawBitmaps],
-    });
-    if (this.drawUndoHistory.length > this.MAX_UNDO) {
-      this.drawUndoHistory.shift();
-    }
+    this.drawUndoHistory.push([]);
+    if (this.drawUndoHistory.length > this.MAX_UNDO) this.drawUndoHistory.shift();
   }
 
-  private applyDrawSnapshot(snapshot: DrawLayerSnapshot): void {
-    // Bitmaps first: if the second patch never lands, content is duplicated, not lost
-    this.applyPatch({ path: 'drawBitmaps', value: snapshot.drawBitmaps });
-    this.applyPatch({ path: 'strokes', value: snapshot.strokes });
+  private recordUndo(kind: 'draw' | 'texture', path: MapListPath, inverse: ListOp[]): void {
+    const history = kind === 'draw' ? this.drawUndoHistory : this.textureTileUndoHistory;
+    if (!inverse.length) return;
+    if (!history.length) history.push([]);
+    history[history.length - 1].push({ path, inverse });
+  }
+
+  /** Apply one step's inverse ops, newest first. Not recorded again. */
+  private applyUndoStep(step: UndoStep): void {
+    const map = this.currentMap;
+    if (!map) return;
+    const m = map as unknown as Record<string, unknown[]>;
+    // Bitmaps before strokes, as everywhere: a lost second message duplicates, never deletes.
+    const ordered = [...step].reverse().sort((a, b) =>
+      (a.path === 'drawBitmaps' ? 0 : 1) - (b.path === 'drawBitmaps' ? 0 : 1));
+    for (const { path, inverse } of ordered) {
+      this.commitList(path, applyListOps(m[path] ?? [], inverse, listKeyFor(path)));
+    }
   }
 
   get strokes(): Stroke[] {
@@ -202,40 +253,126 @@ export class LobbyStoreService {
 
   constructor() {
     // Listen for incoming patches from other clients
-    this.socket.patches$.subscribe((patch) => {
-      // Patches for a map that is still loading wait for it; patches for any other map are not ours.
-      if (patch.mapId && patch.mapId === this.loadingMapId) {
-        this.bufferedPatches.push(patch);
-        return;
-      }
-      if (patch.mapId && patch.mapId !== this.currentMapId) return;
-
-      // Check if this is an echo of our own patch
-      const patchHash = this.hashPatch(patch);
-      
-      if (this.pendingPatchHashes.has(patchHash)) {
-        console.log('[LobbyStore] ⏭️ Skipping echo of our own patch:', patch.path, 'hash:', patchHash.substring(0, 30));
-        this.pendingPatchHashes.delete(patchHash);
-        return;
-      }
-      
-      this.applyRemotePatch(patch);
-    });
+    this.socket.patches$.subscribe((patch) => this.receive({ kind: 'patch', event: patch }));
+    this.socket.tokenOps$.subscribe((event) => this.receive({ kind: 'tokens', event }));
+    this.socket.listOps$.subscribe((event) => this.receive({ kind: 'list', event }));
+    this.socket.rejected$.subscribe((r) => this.onRejected(r));
 
     // Map index (folders, player locations, background) changed on the server.
     this.socket.indexChanged$.subscribe(index => this.applyIndex(index));
+
+    // Anything broadcast while the connection was down never reached us — reload.
+    this.socket.reconnected$.subscribe(() => void this.resyncCurrentMap('reconnect'));
+  }
+
+  private receive(change: BufferedChange): void {
+    const mapId = change.event.mapId;
+    // Changes for a map that is still loading wait for it; changes for any other map are not ours.
+    if (mapId && mapId === this.loadingMapId) {
+      this.bufferedPatches.push(change);
+      return;
+    }
+    if (mapId && mapId !== this.currentMapId) return;
+
+    // Seen, whether ours or not: later whole-list writes are based on it.
+    this.mapRev = newerRev(this.mapRev, change.event.rev);
+
+    // Our own change coming back: already applied locally.
+    const opId = change.event.opId;
+    if (opId && this.unacked.delete(opId)) return;
+
+    if (change.kind === 'patch') this.applyRemotePatch(change.event);
+    else if (change.kind === 'tokens') this.applyRemoteListOps('tokens', change.event.ops);
+    else this.applyRemoteListOps(change.event.path, change.event.ops);
   }
 
   /**
-   * Create a hash of a complete patch (path + value) for echo detection
+   * The server refused one of our whole-list writes: someone else changed that list after the
+   * copy it was built from. Take the server's version and tell the user to redo it.
    */
-  private hashPatch(patch: JsonPatch): string {
-    if (Array.isArray(patch.value)) {
-      // For arrays, hash path + IDs + length
-      const ids = patch.value.map((item: any) => item.id || '').sort().join(',');
-      return `${patch.path}:arr:${patch.value.length}:${ids}`;
+  private onRejected(r: WriteRejection): void {
+    if (r.doc !== 'map' || r.mapId !== this.currentMapId) return;
+    if (r.opId) this.unacked.delete(r.opId);
+    this.mapRev = newerRev(this.mapRev, r.rev);
+    const map = this.currentMap;
+    if (!map) return;
+    (map as unknown as Record<string, unknown>)[r.path] = r.value;
+    this.publishLocalChange(map);
+    this.notifications.warning(STALE_WRITE_MESSAGE, 6000);
+    this.socket.log('writeRejected', { doc: 'map', path: r.path, mapId: r.mapId });
+  }
+
+  private alreadyAppended(map: LobbyMap, patch: JsonPatch): boolean {
+    const keys = patch.path.replace(/^\//, '').split(/[./]/);
+    if (keys[keys.length - 1] !== '-' || keys.length !== 2) return false;
+    const id = (patch.value as { id?: unknown } | null)?.id;
+    const list = (map as unknown as Record<string, unknown>)[keys[0]];
+    return typeof id === 'string' && Array.isArray(list) && list.some((x: { id?: unknown }) => x?.id === id);
+  }
+
+  /** Remember an own change until its echo; drop ones that never came back. */
+  private trackOwn(change: Omit<UnackedChange, 'at'>): string {
+    const now = Date.now();
+    for (const [id, c] of this.unacked) {
+      if (now - c.at > UNACKED_TTL_MS) this.unacked.delete(id);
     }
-    return `${patch.path}:${JSON.stringify(patch.value)}`;
+    const opId = generateId();
+    this.unacked.set(opId, { ...change, at: now });
+    return opId;
+  }
+
+  /**
+   * Re-read the open map (and the index) from the server.
+   *
+   * Runs after a reconnect: room membership is restored by the socket service, but whatever
+   * was broadcast in between is gone, and without this the client kept working on — and
+   * writing back — its outdated copy. Own changes the server has not confirmed yet are
+   * replayed on top, then anything that arrived during the load.
+   */
+  async resyncCurrentMap(reason: string): Promise<void> {
+    const mapId = this.currentMapId;
+    if (!mapId || !this.worldName || this.loadingMapId) return;
+
+    const seq = ++this.mapLoadSeq;
+    this.loadingMapId = mapId;
+    this.bufferedPatches = [];
+    const [map, index] = await Promise.all([
+      this.api.loadMap(this.worldName, mapId),
+      this.api.loadLobby(this.worldName).catch(() => null),
+    ]);
+    if (seq !== this.mapLoadSeq) return; // a map switch took over
+    this.loadingMapId = '';
+
+    const current = this.lobby;
+    if (!current || !map) {
+      this.socket.log('resyncFailed', { reason, mapId });
+      return;
+    }
+    if (index) this.applyIndex(index);
+
+    let replayed = 0;
+    for (const change of this.unacked.values()) {
+      if (change.mapId !== mapId) continue;
+      // Replays are idempotent except appends: a stroke the server already stored would double.
+      if (change.patch && this.alreadyAppended(map, change.patch)) continue;
+      if (change.patch) applyJsonPatchTo(map, change.patch);
+      if (change.ops && change.listPath) {
+        const m = map as unknown as Record<string, unknown[]>;
+        m[change.listPath] = applyListOps(m[change.listPath] ?? [], change.ops, listKeyFor(change.listPath));
+      }
+      replayed++;
+    }
+
+    this.mapRev = newerRev(null, (map as { __rev?: RevStamp }).__rev);
+    current.maps = { [mapId]: map };
+    this.migrateLobby(current);
+    this.lobbySubject.next({ ...current });
+
+    const buffered = this.bufferedPatches;
+    this.bufferedPatches = [];
+    for (const change of buffered) this.receive(change);
+
+    this.socket.log('resynced', { reason, mapId, replayed, buffered: buffered.length, tokens: map.tokens?.length });
   }
 
   /**
@@ -514,6 +651,7 @@ export class LobbyStoreService {
     current.maps = { [mapId]: map };
     this.migrateLobby(current);
     this.currentMapId = mapId;
+    this.mapRev = newerRev(null, (map as { __rev?: RevStamp }).__rev);
     // Undo history belongs to the map it was recorded on.
     this.drawUndoHistory = [];
     this.textureTileUndoHistory = [];
@@ -521,7 +659,7 @@ export class LobbyStoreService {
 
     const buffered = this.bufferedPatches;
     this.bufferedPatches = [];
-    for (const patch of buffered) this.applyRemotePatch(patch);
+    for (const change of buffered) this.receive(change);
   }
 
   // ─── Map management (server-owned index, see backend lobby-index.ts) ─────
@@ -669,7 +807,7 @@ export class LobbyStoreService {
 
       tokens.push({ ...token, id: token.id ?? generateId(), tag });
     }
-    this.applyPatch({ path: 'tokens', value: tokens });
+    this.commitTokens(tokens);
   }
 
   /**
@@ -693,20 +831,20 @@ export class LobbyStoreService {
     const tokens = this.tokens.map(t => moving.has(t.id)
       ? { ...t, position: { q: t.position.q + delta.q, r: t.position.r + delta.r } }
       : t);
-    this.applyPatch({ path: 'tokens', value: tokens });
+    this.commitTokens(tokens);
   }
 
   /** Remove several tokens in one patch. */
   removeTokens(tokenIds: string[]): void {
     const gone = new Set(tokenIds);
-    this.applyPatch({ path: 'tokens', value: this.tokens.filter(t => !gone.has(t.id)) });
+    this.commitTokens(this.tokens.filter(t => !gone.has(t.id)));
   }
 
   /** Setzt oder löscht die Kennzeichnung eines Tokens (GM tippt sie von Hand). */
   setTokenTag(tokenId: string, tag: string): void {
     const tokens = this.tokens.map(t =>
       t.id === tokenId ? { ...t, tag: tag.trim() || undefined } : t);
-    this.applyPatch({ path: 'tokens', value: tokens });
+    this.commitTokens(tokens);
   }
 
   /**
@@ -807,7 +945,7 @@ export class LobbyStoreService {
 
     moveLinkedDescendants(tokenId);
 
-    this.applyPatch({ path: 'tokens', value: tokens });
+    this.commitTokens(tokens);
   }
 
   /**
@@ -841,7 +979,7 @@ export class LobbyStoreService {
       }
     }
 
-    this.applyPatch({ path: 'tokens', value: tokens });
+    this.commitTokens(tokens);
   }
 
   private rotateHexOffset(offset: { q: number; r: number }, degrees: number): { q: number; r: number } {
@@ -907,7 +1045,7 @@ export class LobbyStoreService {
     if (index === -1) return;
 
     tokens[index] = { ...tokens[index], ...updates };
-    this.applyPatch({ path: 'tokens', value: tokens });
+    this.commitTokens(tokens);
   }
 
   /**
@@ -915,7 +1053,7 @@ export class LobbyStoreService {
    */
   removeToken(tokenId: string): void {
     const tokens = this.tokens.filter(t => t.id !== tokenId);
-    this.applyPatch({ path: 'tokens', value: tokens });
+    this.commitTokens(tokens);
   }
 
   // ============================================
@@ -954,15 +1092,11 @@ export class LobbyStoreService {
     };
 
     /*
-     * Appended, not written as a whole new array.
-     *
-     * Replacing `strokes` wholesale made every stroke a last-writer-wins race: two people drawing
-     * at the same moment each sent the entire array, and whichever patch landed second silently
-     * dropped the other's line — "the drawings sometimes disappear". An append carries only the
-     * new stroke, so two of them cannot overwrite one another, and the payload stops growing with
-     * everything already on the map.
+     * Sent as one "create" op, never as the whole array: two people drawing at once each sent
+     * the entire list before, and the second silently dropped the other's line. The inverse
+     * (remove exactly this stroke) goes into the undo step.
      */
-    this.applyPatch({ path: 'strokes/-', value: newStroke });
+    this.commitList('strokes', [...this.strokes, newStroke], 'draw');
   }
 
   addDrawBitmap(bitmap: Omit<DrawBitmap, 'id'>): void {
@@ -972,8 +1106,7 @@ export class LobbyStoreService {
       drawOrder: bitmap.drawOrder ?? this.getNextDrawOrder(),
       id: generateId(),
     };
-    const drawBitmaps = [...this.drawBitmaps, newBitmap];
-    this.applyPatch({ path: 'drawBitmaps', value: drawBitmaps });
+    this.commitList('drawBitmaps', [...this.drawBitmaps, newBitmap], 'draw');
   }
 
   /**
@@ -986,7 +1119,7 @@ export class LobbyStoreService {
     if (index < 0 || pieces.length === 0) return false;
     const drawBitmaps = [...this.drawBitmaps];
     drawBitmaps.splice(index, 1, ...pieces);
-    this.applyPatch({ path: 'drawBitmaps', value: drawBitmaps });
+    this.commitList('drawBitmaps', drawBitmaps);
     return true;
   }
 
@@ -997,52 +1130,20 @@ export class LobbyStoreService {
    */
   applyDrawChanges(strokes: Stroke[], drawBitmaps: DrawBitmap[], recordUndo = true): void {
     if (recordUndo) this.captureDrawSnapshot();
-    const map = this.currentMap;
-    if (!map) return;
+    if (!this.currentMap) return;
 
     /*
      * Bitmaps BEFORE strokes. A lasso cut replaces strokes with a bitmap; when only the strokes
-     * patch reached the server (the bitmap one was over the socket size limit and dropped), the
+     * change reached the server (the bitmap one was over the socket size limit and dropped), the
      * strokes were deleted and their replacement never stored — drawings lost on reload. In this
-     * order a lost second patch leaves a duplicate at worst.
+     * order a lost second message leaves a duplicate at worst.
+     *
+     * Both as ops against the current lists: the caller's arrays were built from this client's
+     * view, and only what it actually changed is sent — a stroke someone else drew meanwhile is
+     * neither in the "before" nor removed.
      */
-    const patches: JsonPatch[] = [
-      { path: 'drawBitmaps', value: drawBitmaps },
-      { path: 'strokes', value: strokes },
-    ];
-    const mapId = this.currentMapId;
-
-    for (const patch of patches) {
-      const patchHash = this.hashPatch(patch);
-      this.pendingPatchHashes.add(patchHash);
-      setTimeout(() => this.pendingPatchHashes.delete(patchHash), 10000);
-      this.applyJsonPatch(map, patch);
-    }
-    map.updatedAt = Date.now();
-
-    const lobby = this.lobby;
-    if (lobby) {
-      lobby.maps[this.currentMapId] = { ...map };
-      lobby.updatedAt = Date.now();
-      this.lobbySubject.next({ ...lobby });
-
-      this.scheduleAutoSave();
-    }
-
-    this.socket.ensureConnected().then(() => {
-      for (const patch of patches) {
-        this.socket.sendPatch(this.worldName, mapId, patch);
-      }
-    }).catch(() => {
-      // Same fallback as `applyPatch`: only when the socket cannot carry the change.
-      console.warn('[LobbyStore] Socket unavailable — falling back to a full save (draw changes)');
-      const lobby = this.lobby;
-      if (lobby) {
-        this.api.saveLobby(this.worldName, lobby).catch(err => {
-          console.error('[LobbyStore] Failed to save:', err);
-        });
-      }
-    });
+    this.commitList('drawBitmaps', drawBitmaps, 'draw');
+    this.commitList('strokes', strokes, 'draw');
   }
 
   /**
@@ -1054,68 +1155,59 @@ export class LobbyStoreService {
       id: generateId(),
     };
 
-    const textureStrokes = [...this.textureStrokes, newTextureStroke];
-    this.applyPatch({ path: 'textureStrokes', value: textureStrokes });
+    this.commitList('textureStrokes', [...this.textureStrokes, newTextureStroke]);
   }
 
   /**
    * Clear all texture strokes and tiles.
    */
   clearAllTextures(): void {
-    this.applyPatch({ path: 'textureStrokes', value: [] });
-    this.applyPatch({ path: 'textureTiles', value: [] });
+    this.commitList('textureStrokes', []);
+    this.commitList('textureTiles', []);
   }
 
   /**
-   * Update texture tiles (tile-based texture system).
+   * Update texture tiles (tile-based texture system). Recorded into the texture undo step
+   * opened by `captureTextureTileSnapshot`.
    */
   updateMapTiles(tiles: TextureTile[]): void {
-    this.applyPatch({ path: 'textureTiles', value: tiles });
+    this.commitList('textureTiles', tiles, 'texture');
   }
 
   /**
    * Remove a specific stroke by ID (for eraser).
    */
   removeStroke(strokeId: string): void {
-    const strokes = this.strokes.filter(s => s.id !== strokeId);
-    this.applyPatch({ path: 'strokes', value: strokes });
+    // Only this stroke is removed — the whole array from this view also deleted whatever
+    // anyone else had drawn since it last updated.
+    this.commitList('strokes', this.strokes.filter(s => s.id !== strokeId));
   }
 
   /**
-   * Undo the last stroke.
+   * Undo the last stroke — only this client's own changes in that step.
    */
   undoStroke(): boolean {
     if (this.drawUndoHistory.length === 0) return false;
-    const previous = this.drawUndoHistory.pop()!;
-    this.applyDrawSnapshot(previous);
+    this.applyUndoStep(this.drawUndoHistory.pop()!);
     return true;
   }
 
   /**
-   * Capture current texture tiles for undo (NEW).
-   * Call this BEFORE starting a texture stroke.
+   * Open a texture undo step. Call this BEFORE starting a texture stroke.
    */
   captureTextureTileSnapshot(): void {
-    const currentTiles = this.currentMap?.textureTiles || [];
-    // Deep copy the tiles array
-    const snapshot = JSON.parse(JSON.stringify(currentTiles));
-    this.textureTileUndoHistory.push(snapshot);
-    
-    // Limit history size
+    this.textureTileUndoHistory.push([]);
     if (this.textureTileUndoHistory.length > this.MAX_UNDO) {
       this.textureTileUndoHistory.shift();
     }
   }
 
   /**
-   * Undo the last texture tile changes (NEW).
+   * Undo the last texture tile changes — only this client's own.
    */
   undoTextureTiles(): boolean {
     if (this.textureTileUndoHistory.length === 0) return false;
-
-    const previousTiles = this.textureTileUndoHistory.pop()!;
-    // Apply without adding to undo history (direct patch)
-    this.applyPatch({ path: 'textureTiles', value: previousTiles });
+    this.applyUndoStep(this.textureTileUndoHistory.pop()!);
     return true;
   }
 
@@ -1124,7 +1216,7 @@ export class LobbyStoreService {
    */
   deleteImage(imageId: string): void {
     const images = this.images.filter(img => img.id !== imageId);
-    this.applyPatch({ path: 'images', value: images });
+    this.commitList('images', images);
   }
 
   /**
@@ -1149,11 +1241,9 @@ export class LobbyStoreService {
 
     this.captureDrawSnapshot();
 
-    const strokes = this.strokes.filter(s => !doomed(s));
-    this.applyPatch({ path: 'strokes', value: strokes });
+    this.commitList('strokes', this.strokes.filter(s => !doomed(s)), 'draw');
     if (scope === 'all') {
-      const drawBitmaps = this.drawBitmaps.filter(b => b.layerId !== targetId);
-      this.applyPatch({ path: 'drawBitmaps', value: drawBitmaps });
+      this.commitList('drawBitmaps', this.drawBitmaps.filter(b => b.layerId !== targetId), 'draw');
     }
   }
 
@@ -1162,8 +1252,7 @@ export class LobbyStoreService {
    */
   addFogStroke(stroke: Omit<Stroke, 'id'>): void {
     const newStroke: Stroke = { ...stroke, id: generateId() };
-    const fogStrokes = [...this.fogStrokes, newStroke];
-    this.applyPatch({ path: 'fogStrokes', value: fogStrokes });
+    this.commitList('fogStrokes', [...this.fogStrokes, newStroke]);
   }
 
   /**
@@ -1171,7 +1260,7 @@ export class LobbyStoreService {
    */
   clearFog(): void {
     if (this.fogStrokes.length === 0) return;
-    this.applyPatch({ path: 'fogStrokes', value: [] });
+    this.commitList('fogStrokes', []);
   }
 
   /** Whether the current map starts fully fogged (the default — see `LobbyMap.fogOff`). */
@@ -1242,7 +1331,7 @@ export class LobbyStoreService {
     };
 
     const images = [...this.images, newImage];
-    this.applyPatch({ path: 'images', value: images });
+    this.commitList('images', images);
     return newImage.id;
   }
 
@@ -1297,7 +1386,7 @@ export class LobbyStoreService {
     }
 
     if (hasChanges) {
-      this.applyPatch({ path: 'images', value: images });
+      this.commitList('images', images);
     }
 
     this.pendingImageUpdates.clear();
@@ -1328,7 +1417,7 @@ export class LobbyStoreService {
    */
   removeImage(id: string): void {
     const images = this.images.filter(i => i.id !== id);
-    this.applyPatch({ path: 'images', value: images });
+    this.commitList('images', images);
   }
 
   // Z-index management
@@ -1344,7 +1433,7 @@ export class LobbyStoreService {
     current.zIndex = nextZ + 0.5;
 
     this.normalizeZIndices(images);
-    this.applyPatch({ path: 'images', value: images });
+    this.commitList('images', images);
   }
 
   moveImageBackward(id: string): void {
@@ -1359,7 +1448,7 @@ export class LobbyStoreService {
     current.zIndex = prevZ - 0.5;
 
     this.normalizeZIndices(images);
-    this.applyPatch({ path: 'images', value: images });
+    this.commitList('images', images);
   }
 
   moveImageToFront(id: string): void {
@@ -1376,7 +1465,7 @@ export class LobbyStoreService {
       .map(i => i.zIndex));
     
     images[index] = { ...images[index], zIndex: maxZ + 1 };
-    this.applyPatch({ path: 'images', value: images });
+    this.commitList('images', images);
   }
 
   moveImageToBack(id: string): void {
@@ -1393,7 +1482,7 @@ export class LobbyStoreService {
       .map(i => i.zIndex));
     
     images[index] = { ...images[index], zIndex: minZ - 1 };
-    this.applyPatch({ path: 'images', value: images });
+    this.commitList('images', images);
   }
 
   toggleImageLayer(id: string): void {
@@ -1405,7 +1494,7 @@ export class LobbyStoreService {
     const newLayer = currentLayer === 'foreground' ? 'background' : 'foreground';
     
     images[index] = { ...images[index], layer: newLayer };
-    this.applyPatch({ path: 'images', value: images });
+    this.commitList('images', images);
   }
 
   private normalizeZIndices(images: MapImage[]): void {
@@ -1470,7 +1559,7 @@ export class LobbyStoreService {
     };
 
     const layers = [...map.layers, newLayer];
-    this.applyPatch({ path: 'layers', value: layers });
+    this.commitList('layers', layers);
 
     // Draw layers become active when created
     if (type === 'draw' || !map.activeLayerId) {
@@ -1503,29 +1592,23 @@ export class LobbyStoreService {
       return;
     }
 
-    this.applyPatch({ path: 'layers', value: layers });
+    this.commitList('layers', layers);
 
     // Remove all images and tiles on this layer
     const images = this.images.filter(img => img.layerId !== layerId);
     if (images.length !== this.images.length) {
-      this.applyPatch({ path: 'images', value: images });
+      this.commitList('images', images);
     }
 
     const tiles = (map.textureTiles || []).filter(tile => tile.layerId !== layerId);
     if (tiles.length !== (map.textureTiles || []).length) {
-      this.applyPatch({ path: 'textureTiles', value: tiles });
+      this.commitList('textureTiles', tiles);
     }
 
     // Remove draw content on this layer
     if (deletedLayer.type === 'draw') {
-      const strokes = this.strokes.filter(s => s.layerId !== layerId);
-      const drawBitmaps = this.drawBitmaps.filter(b => b.layerId !== layerId);
-      if (strokes.length !== this.strokes.length) {
-        this.applyPatch({ path: 'strokes', value: strokes });
-      }
-      if (drawBitmaps.length !== this.drawBitmaps.length) {
-        this.applyPatch({ path: 'drawBitmaps', value: drawBitmaps });
-      }
+      this.commitList('drawBitmaps', this.drawBitmaps.filter(b => b.layerId !== layerId));
+      this.commitList('strokes', this.strokes.filter(s => s.layerId !== layerId));
     }
 
     // Switch active layer if needed
@@ -1546,7 +1629,7 @@ export class LobbyStoreService {
     if (index === -1) return;
 
     layers[index] = { ...layers[index], name };
-    this.applyPatch({ path: 'layers', value: layers });
+    this.commitList('layers', layers);
   }
 
   /**
@@ -1561,7 +1644,7 @@ export class LobbyStoreService {
     if (index === -1) return;
 
     layers[index] = { ...layers[index], visible: !layers[index].visible };
-    this.applyPatch({ path: 'layers', value: layers });
+    this.commitList('layers', layers);
   }
 
   /**
@@ -1576,7 +1659,7 @@ export class LobbyStoreService {
     if (index === -1) return;
 
     layers[index] = { ...layers[index], locked: !layers[index].locked };
-    this.applyPatch({ path: 'layers', value: layers });
+    this.commitList('layers', layers);
   }
 
   /**
@@ -1590,7 +1673,7 @@ export class LobbyStoreService {
    * Reorder layers (update all zIndex values).
    */
   reorderLayers(reorderedLayers: Layer[]): void {
-    this.applyPatch({ path: 'layers', value: reorderedLayers });
+    this.commitList('layers', reorderedLayers);
   }
 
   // ============================================
@@ -1676,7 +1759,7 @@ export class LobbyStoreService {
     if (exists) return;
 
     const walls = [...this.walls, { q: hex.q, r: hex.r }];
-    this.applyPatch({ path: 'walls', value: walls });
+    this.commitList('walls', walls);
   }
 
   /**
@@ -1684,7 +1767,7 @@ export class LobbyStoreService {
    */
   removeWall(hex: HexCoord): void {
     const walls = this.walls.filter(w => !(w.q === hex.q && w.r === hex.r));
-    this.applyPatch({ path: 'walls', value: walls });
+    this.commitList('walls', walls);
   }
 
   /**
@@ -1703,7 +1786,7 @@ export class LobbyStoreService {
    * Clear all walls.
    */
   clearWalls(): void {
-    this.applyPatch({ path: 'walls', value: [] });
+    this.commitList('walls', []);
   }
 
   /**
@@ -1724,7 +1807,7 @@ export class LobbyStoreService {
       }
     }
     
-    this.applyPatch({ path: 'walls', value: walls });
+    this.commitList('walls', walls);
   }
 
   /**
@@ -1769,56 +1852,83 @@ export class LobbyStoreService {
       return;
     }
 
-    // Track pending patch hash for echo filtering (store multiple hashes for rapid operations)
-    const patchHash = this.hashPatch(patch);
-    this.pendingPatchHashes.add(patchHash);
-    
-    // Auto-cleanup after 10 seconds to prevent memory leak
-    setTimeout(() => this.pendingPatchHashes.delete(patchHash), 10000);
-    
-    console.log('[LobbyStore] 📤 Applying patch locally and broadcasting:', patch.path, 'hash:', patchHash.substring(0, 30));
+    // Captured now: by the time the socket is ready the user may have switched maps, and the
+    // patch would land on the wrong one.
+    const mapId = this.currentMapId;
+    const opId = this.trackOwn({ mapId, patch });
 
     // Apply locally
     this.applyJsonPatch(map, patch);
-    map.updatedAt = Date.now();
+    this.publishLocalChange(map);
 
-    // Update lobby
+    /*
+     * The patch itself is what persists: the gateway applies it to the map file server-side.
+     * While offline the socket service queues it and sends it on reconnect.
+     *
+     * This used to ALSO POST the entire lobby on every patch, and the server writes every map in
+     * that payload back to disk — so each client continuously overwrote the shared map with its
+     * own view. A later "fallback" full save when the socket was down could never run
+     * (`ensureConnected` does not reject) and would have done the same; it is gone.
+     */
+    // A replaced list/object carries the revision it was built on; the server refuses it if
+    // someone else changed that key since (WriteGuardService).
+    const baseRev = isStructuralPatch(patch) ? this.mapRev ?? undefined : undefined;
+    this.socket.sendPatch(this.worldName, mapId, patch, opId, baseRev);
+  }
+
+  /** Token changes: per-token field ops, never the whole array (see `commitList`). */
+  private commitTokens(next: Token[]): void {
+    this.commitList('tokens', next);
+  }
+
+  /**
+   * Write a map list as per-element ops, never as the whole array (see token-ops.util).
+   * Callers build the next array exactly as before; only the difference is sent, so nothing
+   * someone else added or changed meanwhile is overwritten.
+   *
+   * `undo`: record the inverse into the open draw/texture undo step.
+   */
+  private commitList<T>(path: MapListPath, next: T[], undo?: 'draw' | 'texture'): void {
+    const map = this.currentMap;
+    if (!map) return;
+    const m = map as unknown as Record<string, T[]>;
+    const key = listKeyFor(path);
+    const prev = m[path] ?? [];
+    const ops = diffList(prev, next, key);
+    if (!ops.length) return;
+    const after = applyListOps(prev, ops, key);
+    if (undo) this.recordUndo(undo, path, diffList(after, prev, key));
+
+    const mapId = this.currentMapId;
+    const opId = this.trackOwn({ mapId, ops, listPath: path });
+    m[path] = after;
+    this.publishLocalChange(map);
+    if (path === 'tokens') this.socket.sendTokenOps(this.worldName, mapId, ops as TokenOp[], opId);
+    else this.socket.sendListOps(this.worldName, mapId, path, ops, opId);
+  }
+
+  private applyRemoteListOps(path: string, ops: ListOp[]): void {
+    const map = this.currentMap;
+    if (!map) return;
+    const m = map as unknown as Record<string, unknown[]>;
+    m[path] = applyListOps(m[path] ?? [], ops, listKeyFor(path));
+    map.updatedAt = Date.now();
+    const lobby = this.lobby;
+    if (lobby) {
+      lobby.maps[this.currentMapId] = { ...map };
+      this.lobbySubject.next({ ...lobby });
+    }
+  }
+
+  /** Push a locally changed map to subscribers. */
+  private publishLocalChange(map: LobbyMap): void {
+    map.updatedAt = Date.now();
     const lobby = this.lobby;
     if (lobby) {
       lobby.maps[this.currentMapId] = { ...map };
       lobby.updatedAt = Date.now();
       this.lobbySubject.next({ ...lobby });
-
-      // Schedule filesystem auto-save (debounced)
-      this.scheduleAutoSave();
     }
-
-    /*
-     * The patch itself is what persists: the gateway applies it to the map file server-side.
-     *
-     * This used to ALSO POST the entire lobby on every patch, and the server writes every map in
-     * that payload back to disk — so each client continuously overwrote the shared map with its
-     * own view. Two people drawing meant whoever saved last erased the other's stroke, which is
-     * where disappearing drawings came from. It also uploaded every stroke and bitmap on the map
-     * for each new line drawn.
-     *
-     * Kept only as the fallback for when the socket is unavailable, where a whole-document save
-     * is the only way the work survives at all.
-     */
-    // Captured now: by the time the socket is ready the user may have switched maps, and the
-    // patch would land on the wrong one.
-    const mapId = this.currentMapId;
-    this.socket.ensureConnected().then(() => {
-      this.socket.sendPatch(this.worldName, mapId, patch);
-    }).catch(() => {
-      console.warn('[LobbyStore] Socket unavailable — falling back to a full save:', patch.path);
-      const lobby = this.lobby;
-      if (lobby) {
-        this.api.saveLobby(this.worldName, lobby).catch(err => {
-          console.error('[LobbyStore] Failed to save:', err);
-        });
-      }
-    });
   }
 
   /**
@@ -1831,8 +1941,6 @@ export class LobbyStoreService {
       return;
     }
 
-    console.log('[LobbyStore] 📥 Applying remote patch:', patch.path, Array.isArray(patch.value) ? `array[${patch.value.length}]` : typeof patch.value);
-    
     // Trust the remote patch as source of truth (last write wins)
     // Echo detection ensures we don't overwrite our own changes
     this.applyJsonPatch(map, patch);
@@ -1857,44 +1965,13 @@ export class LobbyStoreService {
   }
 
   // ============================================
-  // Filesystem Auto-Save (NEW)
+  // Filesystem copies
   // ============================================
-
-  /**
-   * Schedule an auto-save of the current map to filesystem.
-   * Debounced to avoid overwhelming the filesystem with writes.
-   */
-  private scheduleAutoSave(): void {
-    if (this.autoSaveTimeout) {
-      clearTimeout(this.autoSaveTimeout);
-    }
-
-    this.autoSaveTimeout = setTimeout(() => {
-      this.performAutoSave();
-      this.autoSaveTimeout = null;
-    }, this.AUTO_SAVE_DELAY);
-  }
-
-  /**
-   * Perform the actual filesystem save.
-   */
-  private async performAutoSave(): Promise<void> {
-    const map = this.currentMap;
-    if (!map || !this.worldName) {
-      return;
-    }
-
-    try {
-      const success = await this.mapStorage.saveMap(this.worldName, map.name, map);
-      if (success) {
-        console.log('[LobbyStore] 💾 Map auto-saved to filesystem:', this.worldName, '/', map.name);
-      } else {
-        console.warn('[LobbyStore] ⚠️ Auto-save failed');
-      }
-    } catch (error) {
-      console.error('[LobbyStore] ❌ Auto-save error:', error);
-    }
-  }
+  //
+  // There is no client autosave any more. It POSTed the whole map (15 MB on the 2026-11-29
+  // session map) from EVERY client five seconds after any change — ~1500 uploads of 1–17 s per
+  // session, enough to saturate connections and time sockets out. The server now keeps rotating
+  // snapshots of each map itself (DataService.snapshotMapIfDue).
 
   /**
    * Manually save the current map to filesystem (for user-triggered saves).
@@ -1904,13 +1981,6 @@ export class LobbyStoreService {
     if (!map || !this.worldName) {
       return false;
     }
-
-    // Cancel any pending auto-save
-    if (this.autoSaveTimeout) {
-      clearTimeout(this.autoSaveTimeout);
-      this.autoSaveTimeout = null;
-    }
-
     return await this.mapStorage.saveMap(this.worldName, map.name, map);
   }
 

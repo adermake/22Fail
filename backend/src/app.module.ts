@@ -23,6 +23,9 @@ import { BattleMapGateway } from './battlemap.gateway';
 import { UsersService } from './users.service';
 import { UsersController } from './users.controller';
 import { AdminGuard } from './admin.guard';
+import { JournalService } from './journal.service';
+import { DiagnosticsGateway } from './diagnostics.gateway';
+import { WriteGuardService } from './write-guard.service';
 
 /**
  * Where the built frontend lives.
@@ -102,6 +105,9 @@ const FRONTEND_ROOT = resolveFrontendRoot();
     MapEditorService,
     MapEditorGateway,
     LibraryChangeInterceptor,
+    JournalService,
+    DiagnosticsGateway,
+    WriteGuardService,
   ],
 })
 export class AppModule {}
