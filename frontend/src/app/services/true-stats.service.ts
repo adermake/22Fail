@@ -14,7 +14,7 @@ import { hashSeed } from '../scripting/dice';
 import { ItemBlock } from '../model/item-block.model';
 import { SkillBlock } from '../model/skill-block.model';
 import { SpellBlock } from '../model/spell-block-model';
-import { isItemEquipped } from '../utils/equip-slot.utils';
+import { isItemEquipped, isWieldedWeapon } from '../utils/equip-slot.utils';
 import { stackAmount } from '../utils/item-stack.util';
 import { roundTo } from '../utils/round.util';
 import {
@@ -327,6 +327,30 @@ export class TrueStatsService {
     for (const root of this.equippedConstructs(sheet)) {
       if (!this.isConstructActive(sheet, root)) continue;
       out.push(...constructWeapons(root, (item, prop) => this.resolveItemStat(sheet, item, prop)));
+    }
+    return out;
+  }
+
+  /**
+   * Everything the character can attack with right now, in equipment order: each wielded weapon,
+   * plus one entry per cutting part of every running Konstrukt — whichever slot that Konstrukt
+   * sits in, so an Armbrust bolted onto an Armschiene is a weapon too.
+   *
+   * The one list behind the lobby weapon picker and the Schadensrechner's Waffenwahl, so the two
+   * cannot disagree about what counts as a weapon.
+   */
+  getWieldedWeapons(sheet: CharacterSheet): ConstructWeapon[] {
+    const out: ConstructWeapon[] = [];
+    for (const item of sheet.equipment ?? []) {
+      if (!item) continue;
+      if (isConstruct(item)) {
+        if (!isItemEquipped(item) || !this.isConstructActive(sheet, item)) continue;
+        out.push(...constructWeapons(item, (part, prop) => this.resolveItemStat(sheet, part, prop)));
+        continue;
+      }
+      if (isWieldedWeapon(item) && item.efficiency !== undefined) {
+        out.push({ item, effectivity: this.resolveEfficiency(sheet, item), label: item.name, depth: 0 });
+      }
     }
     return out;
   }

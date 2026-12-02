@@ -118,6 +118,23 @@
             @if (showDetails && item.itemType === 'armor' && stability) {
               <span class="tag tag-stab" [class.tag-big]="(full || !isFolded)"><span class="app-icon i-stability"></span> {{ stability }}</span>
             }
+            @if (showDetails && isConstructItem) {
+              @for (w of constructWeaponParts; track $index) {
+                <span class="tag tag-eff" [class.tag-big]="(full || !isFolded)"
+                      [title]="w.label + ' — Effektivität ' + w.effectivity">
+                  <span class="app-icon i-effektivity"></span> {{ w.effectivity }}@if (constructWeaponParts.length > 1 || w.depth > 0) {<span class="tag-part"> {{ w.item.name }}</span>}
+                </span>
+              }
+              @if (constructStabilityTotal) {
+                <span class="tag tag-stab" [class.tag-big]="(full || !isFolded)" title="Stabilität aller Teile"><span class="app-icon i-stability"></span> {{ constructStabilityTotal }}</span>
+              }
+              @if (constructComplexityValue) {
+                <span class="tag tag-complexity" title="Nutzungskomplexität — bindet so viel Fokus, solange ausgerüstet">Komplexität {{ constructComplexityValue }}</span>
+              }
+              @if (constructInert) {
+                <span class="tag tag-unusable" title="Zu wenig freier Fokus — getragen, aber ohne Wirkung">Inaktiv (Fokus)</span>
+              }
+            }
             @if (showDetails && armorDebuff) {
               <span class="tag tag-debuff">-{{ armorDebuff }} SPD</span>
             }
@@ -139,6 +156,14 @@
                     (click)="rollDamage.emit(effectivity); $event.stopPropagation()"
                     (mousedown)="$event.stopPropagation()"
                     title="Schaden würfeln (Eff: {{ effectivity }})">
+              <span class="app-icon i-effektivity"></span>
+            </button>
+          }
+          @if (showDetails && constructBestWeapon; as best) {
+            <button class="roll-damage-btn"
+                    (click)="rollDamage.emit(best.effectivity); $event.stopPropagation()"
+                    (mousedown)="$event.stopPropagation()"
+                    title="Schaden würfeln mit {{ best.item.name }} (Eff: {{ best.effectivity }})">
               <span class="app-icon i-effektivity"></span>
             </button>
           }
@@ -216,10 +241,76 @@
           </div>
         }
   
+        <!-- 2b. Konstrukt: what the assembled machine does, rolled up over every part. -->
+        @if (isConstructItem && (constructPartCount || constructWeaponParts.length || constructMerkmalList.length)) {
+          <div class="construct-section">
+            <span class="construct-title">
+              Konstrukt
+              @if (constructPartCount) { <span class="construct-sub">{{ constructPartCount }} {{ constructPartCount === 1 ? 'Teil' : 'Teile' }}</span> }
+            </span>
+
+            @if (constructWeaponParts.length) {
+              <div class="construct-rows">
+                @for (w of constructWeaponParts; track $index) {
+                  <div class="construct-weapon">
+                    <span class="app-icon i-effektivity"></span>
+                    <span class="cw-name">{{ w.label }}</span>
+                    <span class="cw-eff" title="Effektivität">{{ w.effectivity }}</span>
+                    @if (partRangeLabel(w.item); as range) {
+                      <span class="cw-range" title="Reichweite">{{ range }}</span>
+                    }
+                    <button class="roll-damage-btn cw-roll"
+                            (click)="rollDamage.emit(w.effectivity); $event.stopPropagation()"
+                            (mousedown)="$event.stopPropagation()"
+                            [title]="'Schaden würfeln mit ' + w.item.name + ' (Eff: ' + w.effectivity + ')'">
+                      <span class="app-icon i-effektivity"></span>
+                    </button>
+                  </div>
+                }
+              </div>
+            }
+
+            @if (constructMerkmalList.length) {
+              <div class="construct-rows">
+                <span class="construct-label">Merkmale</span>
+                @for (m of constructMerkmalList; track m.name) {
+                  <div class="construct-merkmal">
+                    <span class="cm-name">{{ m.name }}</span>
+                    <span class="cm-level">Stufe {{ m.totalLevel }}</span>
+                    @for (s of m.sources; track $index) {
+                      <span class="cm-source" [class.inactive]="s.inactive">
+                        {{ s.trail }}@if (s.effect) {: {{ s.effect }}}
+                      </span>
+                    }
+                  </div>
+                }
+              </div>
+            }
+
+            @if (constructEffectList.length) {
+              <div class="construct-rows">
+                <span class="construct-label">Materialeffekte der Teile</span>
+                @for (e of constructEffectList; track $index) {
+                  <span class="cm-source" [class.inactive]="e.inactive">{{ e.trail }}: {{ e.effect }}</span>
+                }
+              </div>
+            }
+
+            @if (constructPartAbilities.length) {
+              <div class="construct-rows">
+                <span class="construct-label">Fähigkeiten &amp; Zauber der Teile</span>
+                @for (a of constructPartAbilities; track $index) {
+                  <span class="cm-source">{{ a.kind }}: {{ a.name }} <span class="cm-trail">({{ a.trail }})</span></span>
+                }
+              </div>
+            }
+          </div>
+        }
+
         <!-- 3. Stat Modifiers -->
-        @if (item.statModifiers && item.statModifiers.length > 0) {
+        @if (displayStatModifiers.length > 0) {
           <div class="stat-modifiers-section">
-            @for (modifier of item.statModifiers; track modifier.stat) {
+            @for (modifier of displayStatModifiers; track modifier.stat) {
               <span class="stat-modifier" [class.positive]="modifier.amount > 0" [class.negative]="modifier.amount < 0">
                 {{ getStatLabel(modifier.stat) }}: {{ modifier.amount > 0 ? '+' : '' }}{{ modifier.amount }}
               </span>
@@ -228,9 +319,9 @@
         }
   
         <!-- 4. Dice Bonuses -->
-        @if (item.diceBonuses && item.diceBonuses.length > 0) {
+        @if (displayDiceBonuses.length > 0) {
           <div class="dice-bonuses-section">
-            @for (bonus of item.diceBonuses; track bonus.name) {
+            @for (bonus of displayDiceBonuses; track $index) {
               <span class="dice-bonus" [class.good]="bonus.value < 0" [class.bad]="bonus.value > 0">
                 {{ bonus.name }}: {{ bonus.value > 0 ? '+' : '' }}{{ bonus.value }}
               </span>
@@ -307,26 +398,11 @@
         }
   
         <!-- 7. Requirements -->
-        @if (item.requirements && (item.requirements.strength || item.requirements.dexterity || item.requirements.speed || item.requirements.intelligence || item.requirements.constitution || item.requirements.chill)) {
+        @if (requirementRows.length) {
           <div class="item-requirements">
             <span class="req-label">Anforderungen:</span>
-            @if (item.requirements.strength) {
-              <span class="req-stat" [class.unmet]="sheet.strength.current < item.requirements.strength">STR {{ item.requirements.strength }}</span>
-            }
-            @if (item.requirements.dexterity) {
-              <span class="req-stat" [class.unmet]="sheet.dexterity.current < item.requirements.dexterity">DEX {{ item.requirements.dexterity }}</span>
-            }
-            @if (item.requirements.speed) {
-              <span class="req-stat" [class.unmet]="sheet.speed.current < item.requirements.speed">SPD {{ item.requirements.speed }}</span>
-            }
-            @if (item.requirements.intelligence) {
-              <span class="req-stat" [class.unmet]="sheet.intelligence.current < item.requirements.intelligence">INT {{ item.requirements.intelligence }}</span>
-            }
-            @if (item.requirements.constitution) {
-              <span class="req-stat" [class.unmet]="sheet.constitution.current < item.requirements.constitution">CON {{ item.requirements.constitution }}</span>
-            }
-            @if (item.requirements.chill) {
-              <span class="req-stat" [class.unmet]="sheet.chill.current < item.requirements.chill">WIL {{ item.requirements.chill }}</span>
+            @for (r of requirementRows; track r.label) {
+              <span class="req-stat" [class.unmet]="r.unmet">{{ r.label }} {{ r.value }}</span>
             }
           </div>
         }

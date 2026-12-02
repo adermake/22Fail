@@ -25,6 +25,24 @@
         </div>
       </div>
 
+      <!-- Waffenwahl: fills the field above. Typing a different number there makes it custom. -->
+      @if (weapons.length) {
+        <div class="dmg-field">
+          <label class="dmg-label">Waffe</label>
+          <div class="dmg-weapon-grid">
+            @for (w of weapons; track $index) {
+              <button class="dmg-weapon-btn"
+                      [class.selected]="activeWeapon === w"
+                      [title]="w.label + ' — Effektivität ' + w.effectivity"
+                      (click)="pickWeapon($index)">
+                <span class="dmg-weapon-name">{{ w.label }}</span>
+                <span class="dmg-weapon-eff">d{{ w.effectivity }}</span>
+              </button>
+            }
+          </div>
+        </div>
+      }
+
       <!-- Severity selector -->
       <div class="dmg-field">
         <label class="dmg-label">Trefferstärke</label>

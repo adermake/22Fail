@@ -682,6 +682,15 @@ export class SheetComponent implements OnInit {
     this.cdr.detectChanges();
   }
 
+  /** Quick picks for the Schadensrechner: every weapon (Konstrukt parts included) and Waffenlos. */
+  damageWeaponOptions(sheet: CharacterSheet): { label: string; effectivity: number }[] {
+    const out = this.trueStats.getWieldedWeapons(sheet)
+      .map(w => ({ label: w.label, effectivity: w.effectivity }));
+    const unarmed = this.trueStats.calculateUnarmedEffectiveness(sheet);
+    if (unarmed > 0) out.push({ label: 'Waffenlos', effectivity: unarmed });
+    return out;
+  }
+
   openDamageCalcWithEfficiency(efficiency: number) {
     this.damageCalcEffektivitaet = efficiency;
     this.showDamageCalc = true;

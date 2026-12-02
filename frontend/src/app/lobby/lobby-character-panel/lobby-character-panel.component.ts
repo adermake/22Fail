@@ -35,7 +35,9 @@ import { SpellcastWindowComponent } from '../../sheet/spellcast-window/spellcast
 import { StatusEffect, ActiveStatusEffect } from '../../model/status-effect.model';
 import { ItemBlock } from '../../model/item-block.model';
 import { isItemEquipped, isWieldedWeapon } from '../../utils/equip-slot.utils';
-import { constructWeapons, isConstruct, rawStatResolver } from '../../utils/construct.util';
+import {
+  ConstructStatProp, ConstructWeapon, constructStability, constructWeapons, isConstruct, rawStatResolver,
+} from '../../utils/construct.util';
 import { applyStability } from '../../utils/stability.util';
 import { JsonPatch } from '../../model/json-patch.model';
 import { hiddenTokenLabel, isTokenNameHidden, tokenLabel } from '../../utils/entry-preview.util';
@@ -350,8 +352,8 @@ const PANEL_TAB_KEY = 'lobby:panel-tab';
       <div class="weapon-choice">
         @for (w of wieldedWeapons; track $index) {
           <button class="wc-btn" [class.active]="isWeaponChoice($index)"
-                  (click)="setWeaponChoice($index)" [title]="w.name + ' — Effektivität ' + itemEffectivity(w)">
-            {{ w.name }} <span class="wc-eff">{{ itemEffectivity(w) }}</span>
+                  (click)="setWeaponChoice($index)" [title]="w.label + ' — Effektivität ' + w.effectivity">
+            {{ w.label }} <span class="wc-eff">{{ w.effectivity }}</span>
           </button>
         }
         <button class="wc-btn wc-both" [class.active]="isWeaponChoice('both')"
@@ -666,6 +668,20 @@ const PANEL_TAB_KEY = 'lobby:panel-tab';
                     <span class="equip-stat-val">{{ item.stability }}</span>
                   </div>
                 }
+                @if (isConstructItem(item)) {
+                  @if (constructStabilityOf(item); as stab) {
+                    <div class="equip-stat-row">
+                      <span class="equip-stat-label"><span class="app-icon i-stability"></span> Stabilität (gesamt)</span>
+                      <span class="equip-stat-val">{{ stab }}</span>
+                    </div>
+                  }
+                  @for (w of constructWeaponsOf(item); track $index) {
+                    <div class="equip-stat-row">
+                      <span class="equip-stat-label"><span class="app-icon i-effektivity"></span> {{ w.label }}</span>
+                      <span class="equip-stat-val">{{ w.effectivity }}</span>
+                    </div>
+                  }
+                }
                 @if (item.description) {
                   <div class="equip-desc">{{ item.description }}</div>
                 }
@@ -726,6 +742,7 @@ const PANEL_TAB_KEY = 'lobby:panel-tab';
             [characterName]="character?.name ?? npc?.name ?? 'Spielleiter'"
             [characterId]="character?.id ?? token.id ?? 'dm'"
             [initialEffektivitaet]="weaponEfficiency > 0 ? weaponEfficiency : undefined"
+            [weapons]="damageWeaponOptions"
             (close)="showDamageRoller.set(false)">
           </app-damage-calculator>
         </div>
@@ -1966,23 +1983,40 @@ export class LobbyCharacterPanelComponent implements OnChanges, AfterViewInit {
    * A Konstrukt contributes one entry per cutting part rather than one for the machine: a frame
    * with two blade-arms and a saw fights as three weapons, each pickable on its own.
    */
-  get wieldedWeapons(): ItemBlock[] {
+  get wieldedWeapons(): ConstructWeapon[] {
     // The NPC stub carries the same equipment objects, so Begleiter go through the identical
     // Konstrukt rules as players — including the Fokus budget.
     const sheet = this.diceSheet;
-    const out: ItemBlock[] = [];
+    if (sheet) return this.trueStats.getWieldedWeapons(sheet);
+    // No sheet to resolve against: forged values, every Konstrukt counted as running.
+    const out: ConstructWeapon[] = [];
     for (const item of this.equipment) {
       if (isConstruct(item)) {
-        if (!isItemEquipped(item)) continue;
-        if (sheet && !this.trueStats.isConstructActive(sheet, item)) continue;
-        for (const w of constructWeapons(item, (part, prop) => sheet
-          ? this.trueStats.resolveItemStat(sheet, part, prop)
-          : rawStatResolver(part, prop))) {
-          out.push(w.item);
-        }
+        if (isItemEquipped(item)) out.push(...constructWeapons(item, rawStatResolver));
         continue;
       }
-      if (isWieldedWeapon(item) && item.efficiency !== undefined) out.push(item);
+      if (isWieldedWeapon(item) && item.efficiency !== undefined) {
+        out.push({ item, effectivity: item.efficiency, label: item.name, depth: 0 });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Quick picks for the Schadensrechner: every weapon, plus Waffenlos for a player. The number
+   * field stays free to type in — these only fill it.
+   *
+   * An NSC whose body has its own Effizienz does not fight with its gear, so it gets no picks.
+   */
+  get damageWeaponOptions(): { label: string; effectivity: number }[] {
+    const body = this.npc?.body;
+    if (this.npc && !body?.useWeaponEffizienz) return [];
+    const bonus = this.npc ? (body?.effizienzBonus ?? 0) : 0;
+    const out = this.wieldedWeapons.map(w => ({ label: w.label, effectivity: w.effectivity + bonus }));
+    const sheet = this.character;
+    if (sheet) {
+      const unarmed = this.trueStats.calculateUnarmedEffectiveness(sheet);
+      if (unarmed > 0) out.push({ label: 'Waffenlos', effectivity: unarmed });
     }
     return out;
   }
@@ -2004,6 +2038,23 @@ export class LobbyCharacterPanelComponent implements OnChanges, AfterViewInit {
    * Only resolvable for a player sheet — an NPC statblock has no `effectActive` collection to
    * draw item modifiers from, so its gear reports its forged value.
    */
+  isConstructItem(item: ItemBlock): boolean { return isConstruct(item); }
+
+  private partResolver = (part: ItemBlock, prop: ConstructStatProp): number => {
+    const sheet = this.diceSheet;
+    return sheet ? this.trueStats.resolveItemStat(sheet, part, prop) : rawStatResolver(part, prop);
+  };
+
+  /** Summed Stabilität of a Konstrukt's working parts. */
+  constructStabilityOf(item: ItemBlock): number {
+    return constructStability(item, this.partResolver);
+  }
+
+  /** A Konstrukt's cutting parts, each as its own weapon. */
+  constructWeaponsOf(item: ItemBlock): ConstructWeapon[] {
+    return constructWeapons(item, this.partResolver);
+  }
+
   itemEffectivity(item: ItemBlock): number {
     const sheet = this.diceSheet;
     return sheet ? this.trueStats.resolveEfficiency(sheet, item) : (item.efficiency ?? 0);
@@ -2014,9 +2065,9 @@ export class LobbyCharacterPanelComponent implements OnChanges, AfterViewInit {
     const weapons = this.wieldedWeapons;
     if (!weapons.length) return 0;
     const choice = this.weaponChoice();
-    if (choice === 'both') return weapons.reduce((sum, w) => sum + this.itemEffectivity(w), 0);
+    if (choice === 'both') return weapons.reduce((sum, w) => sum + w.effectivity, 0);
     const picked = weapons[Math.min(choice, weapons.length - 1)];
-    return picked ? this.itemEffectivity(picked) : 0;
+    return picked ? picked.effectivity : 0;
   }
 
   /** Effectivity used by the panel and the damage calculator. NPCs use their body Effizienz

@@ -77,6 +77,14 @@ export class DamageCalculatorComponent implements OnChanges, OnInit, OnDestroy {
   @Input() characterId: string = 'dm';
   /** Pre-fills the Effektivit\u00E4t field (e.g. from weapon efficiency) */
   @Input() initialEffektivitaet?: number;
+  /**
+   * Quick picks for the Effektivität field — the attacker's weapons (Konstrukt parts included)
+   * and Waffenlos. Picking one only fills the field; typing a custom number stays possible.
+   *
+   * Deliberately NOT reacted to in ngOnChanges: callers bind a getter, so this array is a new
+   * object every change-detection pass, and re-seeding the choice on it would undo the user's pick.
+   */
+  @Input() weapons: { label: string; effectivity: number }[] = [];
   @Output() rolled = new EventEmitter<DamageRollResult>();
   @Output() close = new EventEmitter<void>();
 
@@ -137,6 +145,9 @@ export class DamageCalculatorComponent implements OnChanges, OnInit, OnDestroy {
 
     this.initRollSound();
 
+    // Opened without a value (e.g. the F hotkey on the sheet): start on the first weapon.
+    if (this.initialEffektivitaet == null && this.weapons.length) this.pickWeapon(0);
+
     const savedHistory = localStorage.getItem(STORAGE_KEY_HISTORY);
     if (savedHistory) {
       try {
@@ -158,8 +169,32 @@ export class DamageCalculatorComponent implements OnChanges, OnInit, OnDestroy {
   ngOnChanges(changes: SimpleChanges): void {
     if (changes['initialEffektivitaet'] && changes['initialEffektivitaet'].currentValue != null) {
       this.effektivitaet = changes['initialEffektivitaet'].currentValue;
+      // Mark the weapon the value came from, so the roll is labelled with it.
+      const idx = this.weapons.findIndex(w => w.effectivity === this.effektivitaet);
+      this.pickedWeapon = idx >= 0 ? idx : null;
       this.cdr.markForCheck();
     }
+  }
+
+  /** Index into `weapons` of the quick pick in use; null = a typed-in value. */
+  pickedWeapon: number | null = null;
+
+  pickWeapon(index: number): void {
+    const weapon = this.weapons[index];
+    if (!weapon) return;
+    this.pickedWeapon = index;
+    this.effektivitaet = weapon.effectivity;
+    this.cdr.markForCheck();
+  }
+
+  /**
+   * The pick only counts while the field still holds its number — typing over it makes the roll
+   * a custom one, without needing a separate handler on the input.
+   */
+  get activeWeapon(): { label: string; effectivity: number } | null {
+    if (this.pickedWeapon === null) return null;
+    const weapon = this.weapons[this.pickedWeapon];
+    return weapon && weapon.effectivity === this.effektivitaet ? weapon : null;
   }
 
   selectSeverity(severity: DamageSeverity): void {
@@ -220,7 +255,8 @@ export class DamageCalculatorComponent implements OnChanges, OnInit, OnDestroy {
         bonuses: [],
         timestamp: result.timestamp,
         isSecret: false,
-        actionName: `${this.selectedSeverity.icon} ${this.selectedSeverity.label}`,
+        actionName: `${this.selectedSeverity.icon} ${this.selectedSeverity.label}`
+          + (this.activeWeapon ? ` — ${this.activeWeapon.label}` : ''),
         actionIcon: this.selectedSeverity.icon,
         actionColor: this.selectedSeverity.color,
       };

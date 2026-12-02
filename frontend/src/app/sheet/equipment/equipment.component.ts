@@ -11,7 +11,7 @@ import { CdkDragDrop, CdkDragStart, DragDropModule } from '@angular/cdk/drag-dro
 import { WorldSocketService } from '../../services/world-socket.service';
 import { NotificationService } from '../../services/notification.service';
 import { getEquipSlot } from '../../utils/equip-slot.utils';
-import { constructContents } from '../../utils/construct.util';
+import { constructContents, constructWeight } from '../../utils/construct.util';
 import { roundTo } from '../../utils/round.util';
 
 @Component({
@@ -54,7 +54,8 @@ export class EquipmentComponent {
   }
 
   get armorWeight(): number {
-    return roundTo(this.sheet.equipment?.reduce((sum, item) => sum + (item.weight || 0), 0) || 0);
+    // A Konstrukt weighs what all its parts weigh, not just the frame.
+    return roundTo(this.sheet.equipment?.reduce((sum, item) => sum + constructWeight(item), 0) || 0);
   }
 
   get totalArmorDebuff(): number {
@@ -70,8 +71,7 @@ export class EquipmentComponent {
   }
 
   get combinedDefense(): number {
-    const total = (this.sheet.equipment || []).reduce((sum, item) => sum + (item.stability || 0), 0);
-    return Math.floor(total / 5);
+    return this.trueStats.calculateTotalStability(this.sheet);
   }
 
   deleteItem(index: number) {
@@ -381,6 +381,10 @@ export class EquipmentComponent {
     if (targetSlot === 'extra') {
       return item.itemType !== 'weapon';
     }
+
+    // A Konstrukt is worn wherever it is strapped on: an Armschiene with an Armbrust goes on the
+    // arms, and its parts still fight as weapons from there (getWieldedWeapons reads every slot).
+    if (item.itemType === 'construct') return true;
 
     if (item.itemType !== 'armor') {
       return false;

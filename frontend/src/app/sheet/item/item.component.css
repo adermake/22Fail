@@ -126,6 +126,8 @@
 .tag-unusable{ background: #4d1c21; border-color: #e57373; color: #ffcdd2; }
 .tag-lib     { background: #1e3a5f; border-color: #3b82f6; color: #93c5fd; cursor: pointer; }
 .tag-lib:hover { background: #1e4075; }
+.tag-complexity { background: var(--bg); border-color: var(--border); color: var(--text-muted); }
+.tag-part    { font-weight: 500; opacity: 0.8; }
 .tag-slot    { background: var(--accent); border-color: transparent; color: white; font-size: 0.62rem; letter-spacing: 0.06em; text-transform: uppercase; }
 
 /* Tags grow when item is unfolded */
@@ -309,6 +311,32 @@
 }
 
 /* Effects Section */
+/* Konstrukt roll-up */
+.construct-section {
+  margin: 0.4rem 0;
+  padding: 0.45rem 0.5rem;
+  background: rgba(0, 0, 0, 0.2);
+  border-radius: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+.construct-title { font-size: 0.7rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); }
+.construct-sub { font-weight: 500; text-transform: none; letter-spacing: 0; margin-left: 0.3rem; }
+.construct-rows { display: flex; flex-direction: column; gap: 0.2rem; }
+.construct-label { font-size: 0.65rem; font-weight: 600; color: var(--text-muted); }
+.construct-weapon { display: flex; align-items: center; gap: 0.4rem; font-size: 0.78rem; }
+.cw-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cw-eff { font-weight: 700; color: #a5b4fc; }
+.cw-range { font-size: 0.7rem; color: #6ee7b7; }
+.cw-roll { padding: 0.2rem 0.35rem; font-size: 0.75rem; }
+.construct-merkmal { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.15rem 0.4rem; font-size: 0.76rem; }
+.cm-name { font-weight: 600; }
+.cm-level { font-size: 0.68rem; color: var(--accent); }
+.cm-source { flex-basis: 100%; font-size: 0.7rem; color: var(--text-muted); padding-left: 0.5rem; }
+.cm-source.inactive { text-decoration: line-through; opacity: 0.6; }
+.cm-trail { opacity: 0.7; }
+
 .effects-section {
   margin: 0.4rem 0;
   padding: 0.45rem 0.5rem;

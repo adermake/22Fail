@@ -2,7 +2,14 @@ import { ChangeDetectorRef, Component, EventEmitter, HostListener, Input, OnChan
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { DomSanitizer, SafeHtml } from '@angular/platform-browser';
-import { ItemBlock, ItemCounter } from '../../model/item-block.model';
+import {
+  ItemBlock, ItemCounter, ItemDiceBonus, ItemRequirements, StatModifier,
+} from '../../model/item-block.model';
+import {
+  ConstructMerkmal, ConstructWeapon, ItemStatResolver, constructArmorDebuff, constructComplexity,
+  constructContents, constructMaterialEffects, constructMerkmale, constructRequirements,
+  constructStability, constructWeapons, constructWeight, flattenConstruct, isConstruct,
+} from '../../utils/construct.util';
 import { SpellBlock } from '../../model/spell-block-model';
 import { RuneBlock } from '../../model/rune-block.model';
 import { spellHaltbarkeitsKosten } from '../../utils/spell-costs.util';
@@ -123,8 +130,10 @@ export class ItemComponent implements OnChanges {
     // Resolved values, not the raw fields: a Merkmal that changes effectivity or reach should
     // move the number in the description too.
     const enhanced = KeywordEnhancer.enhance(original, {
-      effectivity: this.item.itemType === 'weapon' ? this.effectivity : undefined,
-      stability: this.item.itemType === 'armor' ? this.stability : undefined,
+      effectivity: this.item.itemType === 'weapon' ? this.effectivity
+        : this.constructBestWeapon?.effectivity,
+      stability: this.item.itemType === 'armor' ? this.stability
+        : this.isConstructItem ? this.constructStabilityTotal : undefined,
       range: this.trueStats.resolveItemStat(this.sheet, this.item, 'meleeRange')
         || this.trueStats.resolveItemStat(this.sheet, this.item, 'rangedRange') || undefined,
     });
@@ -166,9 +175,9 @@ export class ItemComponent implements OnChanges {
   }
 
   get canUseItem(): boolean {
-    if (!this.item.requirements) return true;
-
-    const reqs = this.item.requirements;
+    if (this.item.lost || this.item.broken) return false;
+    const reqs = this.effectiveRequirements;
+    if (!reqs) return true;
     const stats = this.sheet;
 
     if (reqs.strength && stats.strength.current < reqs.strength) return false;
@@ -411,6 +420,7 @@ export class ItemComponent implements OnChanges {
   }
 
   get totalWeight(): number {
+    if (this.isConstructItem) return roundTo(constructWeight(this.item, this.partResolver));
     const unit = this.trueStats.resolveItemStat(this.sheet, this.item, 'weight');
     if (this.item.stackable && (this.item.amount ?? 1) > 1) {
       return roundTo(unit * (this.item.amount ?? 1));
@@ -431,6 +441,7 @@ export class ItemComponent implements OnChanges {
   }
 
   get armorDebuff(): number {
+    if (this.isConstructItem) return constructArmorDebuff(this.item, this.partResolver);
     return this.trueStats.resolveItemStat(this.sheet, this.item, 'armorDebuff');
   }
 
@@ -442,8 +453,12 @@ export class ItemComponent implements OnChanges {
    * A weapon that can do both shows both; a thrown-only weapon just its throw.
    */
   get rangeLabel(): string {
-    const melee = this.trueStats.resolveItemStat(this.sheet, this.item, 'meleeRange');
-    const ranged = this.trueStats.resolveItemStat(this.sheet, this.item, 'rangedRange');
+    return this.rangeLabelOf(this.item);
+  }
+
+  private rangeLabelOf(item: ItemBlock): string {
+    const melee = this.trueStats.resolveItemStat(this.sheet, item, 'meleeRange');
+    const ranged = this.trueStats.resolveItemStat(this.sheet, item, 'rangedRange');
     const parts: string[] = [];
     if (melee > 0) parts.push(formatRangeMeters(roundTo(melee, 1)));
     if (ranged > 0) parts.push(`${formatRangeMeters(roundTo(ranged, 1))} geworfen/geschossen`);
@@ -455,10 +470,128 @@ export class ItemComponent implements OnChanges {
    * (`Schärfe: Effektivität +5`). Empty when nothing is scripted or no condition holds.
    */
   get activeEffects(): string[] {
-    return describeItemModifiers(
-      this.trueStats.getItemModifierBreakdown(this.sheet, this.item),
-      this.trueStats.getItemChoiceBreakdown(this.sheet, this.item),
-    );
+    // A Konstrukt's parts run their own Merkmale; list them under the part they act on.
+    const nodes = this.isConstructItem
+      ? flattenConstruct(this.item, { functional: true })
+      : [{ item: this.item, depth: 0 }];
+    return nodes.flatMap(node => describeItemModifiers(
+      this.trueStats.getItemModifierBreakdown(this.sheet, node.item),
+      this.trueStats.getItemChoiceBreakdown(this.sheet, node.item),
+    ).map(line => (node.depth ? `${node.item.name}: ${line}` : line)));
+  }
+
+  // ── Konstrukt roll-up ─────────────────────────────────────────────────────────
+  // An assembled Konstrukt is one item: the card shows what the whole machine does, not just the
+  // frame. Every number goes through resolveItemStat, so a part's Merkmal moves it here too.
+
+  get isConstructItem(): boolean {
+    return isConstruct(this.item);
+  }
+
+  private readonly partResolver: ItemStatResolver =
+    (part, prop) => this.trueStats.resolveItemStat(this.sheet, part, prop);
+
+  /** Every cutting part, each its own weapon — an Armbrust on an Armschiene shows up here. */
+  get constructWeaponParts(): ConstructWeapon[] {
+    return this.isConstructItem ? constructWeapons(this.item, this.partResolver) : [];
+  }
+
+  /** Best Effektivität among the weapon parts — what the header tag and quick roll use. */
+  get constructBestWeapon(): ConstructWeapon | null {
+    return this.constructWeaponParts.reduce<ConstructWeapon | null>(
+      (best, w) => (!best || w.effectivity > best.effectivity ? w : best), null);
+  }
+
+  get constructStabilityTotal(): number {
+    return constructStability(this.item, this.partResolver);
+  }
+
+  get constructComplexityValue(): number {
+    return constructComplexity(this.item);
+  }
+
+  /** Assembled parts, root excluded. */
+  get constructPartCount(): number {
+    return constructContents(this.item).length;
+  }
+
+  /**
+   * Equipped but over the Fokus budget: carried, not run. Only meaningful in the equipment —
+   * a machine in the backpack is not trying to run.
+   */
+  get constructInert(): boolean {
+    if (!this.isConstructItem || !(this.sheet.equipment ?? []).includes(this.item)) return false;
+    return !this.trueStats.isConstructActive(this.sheet, this.item);
+  }
+
+  get constructMerkmalList(): ConstructMerkmal[] {
+    return this.isConstructItem ? constructMerkmale(this.item) : [];
+  }
+
+  get constructEffectList(): { effect: string; trail: string; inactive: boolean }[] {
+    return this.isConstructItem ? constructMaterialEffects(this.item).filter(e => e.trail !== this.item.name) : [];
+  }
+
+  /** Stat modifiers of every working part, summed per stat. */
+  get constructStatModifiers(): StatModifier[] {
+    const sum = new Map<StatModifier['stat'], number>();
+    for (const node of flattenConstruct(this.item, { functional: true })) {
+      for (const m of node.item.statModifiers ?? []) sum.set(m.stat, (sum.get(m.stat) ?? 0) + m.amount);
+    }
+    return [...sum].filter(([, amount]) => amount !== 0).map(([stat, amount]) => ({ stat, amount }));
+  }
+
+  /** Dice bonuses of every working part, each labelled with the part when it is not the frame. */
+  get constructDiceBonuses(): ItemDiceBonus[] {
+    return flattenConstruct(this.item, { functional: true }).flatMap(node =>
+      (node.item.diceBonuses ?? []).map(b => ({
+        name: node.depth ? `${b.name} (${node.item.name})` : b.name, value: b.value,
+      })));
+  }
+
+  /** Fähigkeiten and Zauber the parts below the frame bring along. */
+  get constructPartAbilities(): { name: string; kind: 'Fähigkeit' | 'Zauber'; trail: string }[] {
+    const out: { name: string; kind: 'Fähigkeit' | 'Zauber'; trail: string }[] = [];
+    for (const node of flattenConstruct(this.item, { functional: true }).slice(1)) {
+      const trail = node.trail.join(' / ');
+      for (const s of node.item.embeddedSkills ?? []) out.push({ name: s.name, kind: 'Fähigkeit', trail });
+      for (const s of node.item.embeddedSpells ?? []) out.push({ name: s.name, kind: 'Zauber', trail });
+    }
+    return out;
+  }
+
+  /** Stat modifiers to show: the whole machine's for a Konstrukt, the item's own otherwise. */
+  get displayStatModifiers(): StatModifier[] {
+    return this.isConstructItem ? this.constructStatModifiers : (this.item.statModifiers ?? []);
+  }
+
+  get displayDiceBonuses(): ItemDiceBonus[] {
+    return this.isConstructItem ? this.constructDiceBonuses : (this.item.diceBonuses ?? []);
+  }
+
+  /** Anforderungen as label/value/unmet rows, zero entries left out. */
+  get requirementRows(): { label: string; value: number; unmet: boolean }[] {
+    const req = this.effectiveRequirements;
+    if (!req) return [];
+    const keys: [keyof ItemRequirements, string][] = [
+      ['strength', 'STR'], ['dexterity', 'DEX'], ['speed', 'SPD'],
+      ['intelligence', 'INT'], ['constitution', 'CON'], ['chill', 'WIL'],
+    ];
+    return keys
+      .filter(([key]) => !!req[key])
+      .map(([key, label]) => ({
+        label, value: req[key]!, unmet: (this.sheet[key]?.current ?? 0) < req[key]!,
+      }));
+  }
+
+  /** Reach of one weapon part, same format as a plain weapon's. */
+  partRangeLabel(part: ItemBlock): string {
+    return this.rangeLabelOf(part);
+  }
+
+  /** Anforderungen as the wearer has to meet them: depth-decayed for a Konstrukt, raw otherwise. */
+  get effectiveRequirements(): ItemRequirements | undefined {
+    return this.isConstructItem ? constructRequirements(this.item) : this.item.requirements;
   }
 
   get showDetails(): boolean {

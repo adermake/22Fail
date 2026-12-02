@@ -948,6 +948,22 @@ describe('TrueStatsService', () => {
       ]);
     });
 
+    it('lists a plain weapon and a Konstrukt worn on the arms as attack options', () => {
+      const sheet = makeSheet();
+      const bow = konstrukt('Armbrust', { efficiency: 9 });
+      const guard = konstrukt('Armschiene', {
+        armorType: 'armschienen', constructMaterialKind: 'armor', stability: 15,
+        sockets: [{ id: 'g1', child: bow }],
+      });
+      const sword = item({ name: 'Schwert', itemType: 'weapon', armorType: 'weapon', efficiency: 6 });
+      sheet.equipment = [sword, guard];
+      expect(svc.getWieldedWeapons(sheet).map(w => [w.label, w.effectivity])).toEqual([
+        ['Schwert', 6],
+        ['Armschiene / Armbrust', 9],
+      ]);
+      expect(svc.calculateTotalStability(sheet)).toBe(3); // the guard still protects
+    });
+
     it('sums weight over every part, broken ones included', () => {
       const sheet = makeSheet();
       sheet.equipment = [machine({

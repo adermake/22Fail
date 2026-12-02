@@ -275,6 +275,7 @@
           [characterName]="sheet.name"
           [characterId]="sheet.id || ''"
           [initialEffektivitaet]="damageCalcEffektivitaet"
+          [weapons]="damageWeaponOptions(sheet)"
           (close)="closeDamageCalc()">
         </app-damage-calculator>
       }
